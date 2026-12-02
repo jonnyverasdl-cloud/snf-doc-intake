@@ -1,0 +1,31 @@
+# Secrets (Rule 2: never commit env files)
+*.env
+.env
+.env.*
+!.env.example
+
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Generated synthetic artifacts & local SQLite databases
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Milestone commit draft messages
+commit_msg*.txt
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

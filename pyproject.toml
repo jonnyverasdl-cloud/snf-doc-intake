@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "snf-doc-intake"
+version = "0.1.0"
+description = "Synthetic skilled nursing facility billing document intake, OCR, structured extraction, and agent CLI."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "langchain==1.5.2",
+    "langchain-google-genai==4.5.4",
+    "langchain-core==1.8.5",
+    "langgraph==1.2.25",
+    "langgraph-checkpoint==4.3.2",
+    "google-genai==3.6.1",
+    "pydantic==2.14.4",
+    "python-dotenv==1.2.4",
+    "reportlab==5.1.3",
+    "pypdfium2==5.15.2",
+    "pillow==13.0.0",
+    "numpy==2.5.5",
+    "pytesseract==0.3.13",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "live: tests that call the live Gemini API (opt-in via pytest -m live)",
+]
+addopts = "-m 'not live' -p no:langsmith"
