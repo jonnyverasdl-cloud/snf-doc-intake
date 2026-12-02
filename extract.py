@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -33,6 +34,15 @@ DEFAULT_SCANS_DIR = Path("data/scans")
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_BASE_DELAY_SECONDS = 5.0
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 60.0
+
+MIN_OCR_TEXT_CHARS = 350
+_DOC_TYPE_ANCHOR_RE = re.compile(r"\b(claim|remittance|era)\b", re.IGNORECASE)
+_PATIENT_ANCHOR_RE = re.compile(r"\bpatient\b", re.IGNORECASE)
+_MEMBER_ANCHOR_RE = re.compile(r"\bmember\b", re.IGNORECASE)
+_PAYER_ANCHOR_RE = re.compile(r"\bpayer\b", re.IGNORECASE)
+_TOTAL_ANCHOR_RE = re.compile(r"\btotal\b", re.IGNORECASE)
+_ISO_DATE_ANCHOR_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_CURRENCY_ANCHOR_RE = re.compile(r"\$\s*\d[\d,]*\.\d{2}")
 
 ExtractionPath = Literal["ocr", "image"]
 
@@ -61,8 +71,37 @@ class ExtractionRecord:
     api_calls: int
     failed_api_calls: int = 0
     error: str | None = None
+    gated: bool = False
+    gate_reasons: list[str] = field(default_factory=list)
     raw_ocr_text: str | None = None
     source_image_path: str | None = None
+
+
+def check_ocr_readability(ocr_text: str) -> tuple[bool, list[str]]:
+    """Pre-model readability gate for the OCR path.
+
+    Returns ``(is_readable, missing_anchors)``. A billing document OCR text must
+    meet a minimum length and contain standard document anchors (document kind,
+    patient & member labels, payer label, at least two ISO dates, at least two
+    currency amounts, and a total label) before invoking the LLM.
+    """
+    missing: list[str] = []
+    stripped = ocr_text.strip()
+    if len(stripped) < MIN_OCR_TEXT_CHARS:
+        missing.append(f"too_short({len(stripped)}<{MIN_OCR_TEXT_CHARS})")
+    if not _DOC_TYPE_ANCHOR_RE.search(stripped):
+        missing.append("missing_document_type_anchor")
+    if not _PATIENT_ANCHOR_RE.search(stripped) or not _MEMBER_ANCHOR_RE.search(stripped):
+        missing.append("missing_patient_or_member_anchor")
+    if not _PAYER_ANCHOR_RE.search(stripped):
+        missing.append("missing_payer_anchor")
+    if len(_ISO_DATE_ANCHOR_RE.findall(stripped)) < 2:
+        missing.append("missing_dates_anchor")
+    if len(_CURRENCY_ANCHOR_RE.findall(stripped)) < 2:
+        missing.append("missing_amounts_anchor")
+    if not _TOTAL_ANCHOR_RE.search(stripped):
+        missing.append("missing_total_anchor")
+    return (len(missing) == 0, missing)
 
 
 class _InvocationFailure(Exception):
@@ -249,6 +288,28 @@ def extract_from_ocr_text(
     retry_base_delay: float = DEFAULT_RETRY_BASE_DELAY_SECONDS,
 ) -> ExtractionRecord:
     """Path 1: extract structured billing data from raw Tesseract OCR text."""
+    is_readable, missing_anchors = check_ocr_readability(ocr_text)
+    if not is_readable:
+        return ExtractionRecord(
+            doc_id=doc_id,
+            path="ocr",
+            extracted=None,
+            checks=CheckResult(
+                needs_review=True,
+                failures=[
+                    CheckFailure(
+                        code="scan_not_readable",
+                        reason="scan not readable",
+                    )
+                ],
+            ),
+            api_calls=0,
+            failed_api_calls=0,
+            gated=True,
+            gate_reasons=missing_anchors,
+            raw_ocr_text=ocr_text,
+        )
+
     classify_msg = HumanMessage(
         content=f"Classify this OCR text from a skilled nursing facility billing document:\n\n{ocr_text}"
     )
@@ -393,7 +454,12 @@ def extract_ocr_directory(
             retry_base_delay=retry_base_delay,
         )
         if progress:
-            status = f"ERROR ({record.error})" if record.error else f"ok (needs_review={record.checks.needs_review})"
+            if record.gated:
+                status = f"GATED (scan not readable: {', '.join(record.gate_reasons)})"
+            elif record.error:
+                status = f"ERROR ({record.error})"
+            else:
+                status = f"ok (needs_review={record.checks.needs_review})"
             print(f"[ocr {idx}/{total_files}] {doc_id}: {status}", flush=True)
         if db_path is not None:
             save_extraction(

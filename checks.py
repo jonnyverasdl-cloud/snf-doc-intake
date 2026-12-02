@@ -16,6 +16,33 @@ from schemas import ClaimSummary, ExtractedDocument
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MEMBER_ID_RE = re.compile(r"^SNF-\d{6}-[A-Z]{2}$")
 
+_CLAIM_REQUIRED_FIELDS = (
+    "claim_number",
+    "statement_date",
+    "facility",
+    "patient_name",
+    "member_id",
+    "payer",
+    "service_start_date",
+    "service_end_date",
+    "total",
+)
+
+_REMITTANCE_REQUIRED_FIELDS = (
+    "remittance_number",
+    "payment_date",
+    "eft_trace_number",
+    "facility",
+    "patient_name",
+    "member_id",
+    "payer",
+    "service_start_date",
+    "service_end_date",
+    "total",
+)
+
+_LINE_ITEM_REQUIRED_FIELDS = ("revenue_code", "description", "units", "amount")
+
 
 @dataclass(frozen=True)
 class CheckFailure:
@@ -50,9 +77,40 @@ def _to_cents(amount: float) -> int:
     return round(amount * 100)
 
 
+def _is_missing(value: object) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str) and not value.strip():
+        return True
+    return False
+
+
 def run_checks(doc: ExtractedDocument) -> CheckResult:
     """Run deterministic billing checks on an extracted document without mutating it."""
     failures: list[CheckFailure] = []
+
+    # 0. Required fields must not be null / blank
+    required_fields = (
+        _CLAIM_REQUIRED_FIELDS if isinstance(doc, ClaimSummary) else _REMITTANCE_REQUIRED_FIELDS
+    )
+    for field_name in required_fields:
+        if _is_missing(getattr(doc, field_name)):
+            failures.append(
+                CheckFailure(
+                    code="missing_required_field",
+                    reason=f"Required field '{field_name}' is missing (null/not readable).",
+                )
+            )
+
+    for idx, item in enumerate(doc.line_items):
+        for item_field in _LINE_ITEM_REQUIRED_FIELDS:
+            if _is_missing(getattr(item, item_field)):
+                failures.append(
+                    CheckFailure(
+                        code="missing_required_field",
+                        reason=f"Required field 'line_items[{idx}].{item_field}' is missing (null/not readable).",
+                    )
+                )
 
     # 1. Line items add up to printed total
     if not doc.line_items:
@@ -62,8 +120,8 @@ def run_checks(doc: ExtractedDocument) -> CheckResult:
                 reason="No line items were extracted from the document.",
             )
         )
-    else:
-        line_sum_cents = sum(_to_cents(item.amount) for item in doc.line_items)
+    elif doc.total is not None and all(item.amount is not None for item in doc.line_items):
+        line_sum_cents = sum(_to_cents(item.amount) for item in doc.line_items if item.amount is not None)
         total_cents = _to_cents(doc.total)
         if line_sum_cents != total_cents:
             diff_cents = total_cents - line_sum_cents
@@ -79,17 +137,21 @@ def run_checks(doc: ExtractedDocument) -> CheckResult:
             )
 
     # 2. Service dates are real calendar dates and in chronological order
-    start_date = _parse_iso_date(doc.service_start_date)
-    end_date = _parse_iso_date(doc.service_end_date)
+    start_date = (
+        _parse_iso_date(doc.service_start_date) if not _is_missing(doc.service_start_date) else None
+    )
+    end_date = (
+        _parse_iso_date(doc.service_end_date) if not _is_missing(doc.service_end_date) else None
+    )
 
-    if start_date is None:
+    if not _is_missing(doc.service_start_date) and start_date is None:
         failures.append(
             CheckFailure(
                 code="invalid_service_date",
                 reason=f"Service start date '{doc.service_start_date}' is not a valid YYYY-MM-DD calendar date.",
             )
         )
-    if end_date is None:
+    if not _is_missing(doc.service_end_date) and end_date is None:
         failures.append(
             CheckFailure(
                 code="invalid_service_date",
@@ -110,7 +172,7 @@ def run_checks(doc: ExtractedDocument) -> CheckResult:
     # Also verify document date (statement_date or payment_date) is a real calendar date
     doc_date_label = "Statement date" if isinstance(doc, ClaimSummary) else "Payment date"
     doc_date_value = doc.statement_date if isinstance(doc, ClaimSummary) else doc.payment_date
-    if _parse_iso_date(doc_date_value) is None:
+    if not _is_missing(doc_date_value) and _parse_iso_date(doc_date_value) is None:
         failures.append(
             CheckFailure(
                 code="invalid_document_date",
@@ -119,7 +181,7 @@ def run_checks(doc: ExtractedDocument) -> CheckResult:
         )
 
     # 3. Member ID matches generated SNF-XXXXXX-LL format
-    if not MEMBER_ID_RE.match(doc.member_id):
+    if not _is_missing(doc.member_id) and not MEMBER_ID_RE.match(doc.member_id):
         failures.append(
             CheckFailure(
                 code="invalid_member_id_format",

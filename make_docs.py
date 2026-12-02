@@ -21,7 +21,7 @@ from typing import Any
 
 import numpy as np
 import pypdfium2 as pdfium
-from PIL import Image, ImageEnhance, ImageFilter
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.units import inch
@@ -30,6 +30,7 @@ from reportlab.pdfgen import canvas
 DEFAULT_SEED = 20260101
 DEFAULT_OUTPUT_DIR = Path("data")
 SCAN_DPI = 200
+HARD_SCAN_DPI = 100
 
 # 100% synthetic fictional reference pools
 FACILITIES = [
@@ -490,6 +491,212 @@ def render_scanned_png(
     }
 
 
+def _draw_fax_stamp(
+    image: Image.Image,
+    rng: np.random.Generator,
+) -> None:
+    """Overlay a semi-transparent rotated rubber stamp across part of the line-items table."""
+    w, h = image.size
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    stamp_w, stamp_h = int(w * 0.34), int(h * 0.085)
+    stamp = Image.new("RGBA", (stamp_w, stamp_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(stamp)
+
+    stamp_texts = ("RECEIVED - BILLING", "FAX COPY - VERIFY", "POSTED / SNF AR", "AUDIT COPY")
+    label = stamp_texts[int(rng.integers(0, len(stamp_texts)))]
+    # Semi-transparent ink (grayscale-ish dark red or dark ink so it survives fax desaturation)
+    ink = (95, 35, 35, 135) if rng.random() < 0.5 else (45, 55, 110, 140)
+
+    draw.rectangle([3, 3, stamp_w - 4, stamp_h - 4], outline=ink, width=3)
+    draw.rectangle([8, 8, stamp_w - 9, stamp_h - 9], outline=ink, width=1)
+    try:
+        font = ImageFont.truetype("arialbd.ttf", size=max(14, int(stamp_h * 0.30)))
+    except OSError:
+        font = ImageFont.load_default()
+    bbox = draw.textbbox((0, 0), label, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    draw.text(((stamp_w - tw) // 2, (stamp_h - th) // 2 - 2), label, fill=ink, font=font)
+
+    stamp_angle = float(rng.uniform(-16.0, 16.0))
+    rotated = stamp.rotate(stamp_angle, resample=Image.Resampling.BICUBIC, expand=True)
+
+    # Place stamp over the line-items table / total region (y ~ 34%..50%, x ~ 35%..62%)
+    pos_x = int(rng.uniform(w * 0.34, w * 0.56))
+    pos_y = int(rng.uniform(h * 0.34, h * 0.47))
+    overlay.alpha_composite(rotated, dest=(pos_x, pos_y))
+
+    composited = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
+    image.paste(composited)
+
+
+def _draw_handwriting_mark(
+    image: Image.Image,
+    rng: np.random.Generator,
+) -> None:
+    """Overlay pen-like handwriting marks (circle, checkmark, underline/scribble) across the table."""
+    w, h = image.size
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    pen_ink = (30, 45, 115, 175)
+
+    # 1. Hand-drawn jittered oval circling part of a table row / amount column
+    cx = float(rng.uniform(w * 0.52, w * 0.78))
+    cy = float(rng.uniform(h * 0.37, h * 0.49))
+    rx = float(rng.uniform(w * 0.10, w * 0.16))
+    ry = float(rng.uniform(h * 0.022, h * 0.036))
+    angles = np.linspace(0.0, 2.15 * np.pi, 44)
+    pts = [
+        (
+            cx + rx * float(np.cos(a)) + float(rng.normal(0, 1.5)),
+            cy + ry * float(np.sin(a)) + float(rng.normal(0, 1.2)),
+        )
+        for a in angles
+    ]
+    draw.line(pts, fill=pen_ink, width=2, joint="curve")
+
+    # 2. Diagonal pen strike/underline crossing the description/units region
+    y_line = float(rng.uniform(h * 0.36, h * 0.48))
+    x0 = float(rng.uniform(w * 0.14, w * 0.25))
+    x1 = float(rng.uniform(w * 0.58, w * 0.74))
+    xs = np.linspace(x0, x1, 20)
+    underline_pts = [
+        (float(x), y_line + float(rng.normal(0, 1.4)) + 0.04 * (float(x) - x0))
+        for x in xs
+    ]
+    draw.line(underline_pts, fill=pen_ink, width=2)
+
+    # 3. Handwritten-style checkmark + rough "OK" loop near the table edge
+    ck_x = float(rng.uniform(w * 0.62, w * 0.80))
+    ck_y = float(rng.uniform(h * 0.41, h * 0.51))
+    check_pts = [
+        (ck_x - 14, ck_y - 4),
+        (ck_x - 4, ck_y + 10),
+        (ck_x + 18, ck_y - 16),
+    ]
+    draw.line(check_pts, fill=pen_ink, width=3)
+
+    composited = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
+    image.paste(composited)
+
+
+def render_hard_scanned_png(
+    pdf_path: Path,
+    png_path: Path,
+    rng: np.random.Generator,
+    dpi: int = HARD_SCAN_DPI,
+) -> dict[str, Any]:
+    """Rasterize page 0 of ``pdf_path`` into a fax-like hard scan (~100 DPI).
+
+    Applies:
+    - Low resolution (~100 DPI)
+    - Stamp or handwriting-style pen mark over part of the line-items table
+    - Fax desaturation, uneven scanner lighting gradient, lower contrast, and blur
+    - Heavier Gaussian + salt-and-pepper noise + horizontal fax streak lines
+    - Stronger page skew (±2.5° to ±4.8°)
+    """
+    png_path.parent.mkdir(parents=True, exist_ok=True)
+    pdf = pdfium.PdfDocument(str(pdf_path))
+    try:
+        page = pdf[0]
+        bitmap = page.render(scale=dpi / 72.0)
+        image = bitmap.to_pil().convert("RGB")
+    finally:
+        pdf.close()
+
+    # 1. Stamp or handwriting-style mark over part of the table (50/50 deterministic)
+    mark_kind = "stamp" if rng.random() < 0.5 else "handwriting"
+    if mark_kind == "stamp":
+        _draw_fax_stamp(image, rng)
+    else:
+        _draw_handwriting_mark(image, rng)
+
+    # 2. Fax-like desaturation, lower contrast, and darker background
+    contrast_factor = float(rng.uniform(0.58, 0.72))
+    brightness_factor = float(rng.uniform(0.88, 0.94))
+    image = ImageEnhance.Color(image).enhance(0.18)
+    image = ImageEnhance.Contrast(image).enhance(contrast_factor)
+    image = ImageEnhance.Brightness(image).enhance(brightness_factor)
+
+    # 3. Fax optical softness
+    image = image.filter(ImageFilter.GaussianBlur(radius=0.55))
+
+    # 4. Uneven roller shading gradient + heavier Gaussian noise + salt-and-pepper + fax streaks
+    arr = np.asarray(image, dtype=np.float32)
+    h, w, _ = arr.shape
+
+    # Gentle horizontal + vertical shading drift (-18 to +8 intensity)
+    gx = np.linspace(float(rng.uniform(-16, -4)), float(rng.uniform(2, 8)), w, dtype=np.float32)
+    gy = np.linspace(float(rng.uniform(-10, 0)), float(rng.uniform(-12, 4)), h, dtype=np.float32)
+    shading = (gx[None, :] + gy[:, None])[:, :, None]
+    arr = arr + shading
+
+    noise_sigma = float(rng.uniform(14.0, 21.0))
+    arr = arr + rng.normal(0.0, noise_sigma, size=arr.shape)
+
+    # Salt-and-pepper fax speckles (~0.25% dark, ~0.12% bright)
+    speck_roll = rng.random((h, w))
+    arr[speck_roll < 0.0025] = rng.uniform(20.0, 95.0)
+    arr[speck_roll > 0.9988] = rng.uniform(230.0, 255.0)
+
+    # 1-2 faint horizontal fax transmission streaks
+    streak_count = int(rng.integers(1, 3))
+    for _ in range(streak_count):
+        sy = int(rng.integers(int(h * 0.15), int(h * 0.65)))
+        arr[sy : min(sy + 2, h), :, :] *= float(rng.uniform(0.72, 0.86))
+
+    arr = np.clip(arr, 0, 255)
+    degraded = Image.fromarray(arr.astype(np.uint8), mode="RGB")
+
+    # 5. Stronger fax skew (±2.5° to ±4.8°)
+    magnitude = float(rng.uniform(2.5, 4.8))
+    sign = -1.0 if rng.random() < 0.5 else 1.0
+    angle_deg = round(sign * magnitude, 3)
+
+    border_fill = (212, 212, 210)
+    scanned = degraded.rotate(
+        angle_deg,
+        resample=Image.Resampling.BICUBIC,
+        expand=False,
+        fillcolor=border_fill,
+    )
+    scanned.save(png_path, format="PNG")
+
+    return {
+        "dpi": dpi,
+        "mark_kind": mark_kind,
+        "angle_deg": angle_deg,
+        "contrast_factor": round(contrast_factor, 3),
+        "brightness_factor": round(brightness_factor, 3),
+        "noise_sigma": round(noise_sigma, 3),
+    }
+
+
+def generate_hard_scans(
+    output_dir: Path = DEFAULT_OUTPUT_DIR,
+    seed: int = DEFAULT_SEED,
+    dpi: int = HARD_SCAN_DPI,
+) -> list[dict[str, Any]]:
+    """Generate fax-like hard PNG scans (``scans_hard/<doc_id>.png``) from existing PDFs.
+
+    Uses the exact same 12 documents and ground truth generated by ``generate_all_documents``.
+    """
+    pdfs_dir = output_dir / "pdfs"
+    hard_dir = output_dir / "scans_hard"
+    pdf_files = sorted(pdfs_dir.glob("*.pdf"))
+    if not pdf_files:
+        generate_all_documents(output_dir=output_dir, seed=seed)
+        pdf_files = sorted(pdfs_dir.glob("*.pdf"))
+
+    np_rng = np.random.default_rng(seed + 999)
+    metadata: list[dict[str, Any]] = []
+    for pdf_path in pdf_files:
+        png_path = hard_dir / f"{pdf_path.stem}.png"
+        params = render_hard_scanned_png(pdf_path, png_path, rng=np_rng, dpi=dpi)
+        params["doc_id"] = pdf_path.stem
+        metadata.append(params)
+    return metadata
+
+
 def generate_all_documents(
     output_dir: Path = DEFAULT_OUTPUT_DIR,
     seed: int = DEFAULT_SEED,
@@ -533,6 +740,11 @@ def main() -> None:
         default=DEFAULT_SEED,
         help=f"Deterministic random seed (default: {DEFAULT_SEED})",
     )
+    parser.add_argument(
+        "--hard",
+        action="store_true",
+        help="Also generate fax-like hard scans (~100 DPI, stronger skew/noise, stamp/mark) into scans_hard/.",
+    )
     args = parser.parse_args()
 
     specs = generate_all_documents(output_dir=args.output_dir, seed=args.seed)
@@ -544,6 +756,14 @@ def main() -> None:
         f"in '{args.output_dir}' (seed={args.seed})."
     )
     print(f"Documents with deliberate billing anomalies: {', '.join(anomalous)}")
+    if args.hard:
+        hard_meta = generate_hard_scans(output_dir=args.output_dir, seed=args.seed)
+        stamps = sum(1 for m in hard_meta if m["mark_kind"] == "stamp")
+        marks = sum(1 for m in hard_meta if m["mark_kind"] == "handwriting")
+        print(
+            f"Generated {len(hard_meta)} hard fax-like scans in '{args.output_dir / 'scans_hard'}' "
+            f"({stamps} stamp, {marks} handwriting; ~{HARD_SCAN_DPI} DPI)."
+        )
 
 
 if __name__ == "__main__":

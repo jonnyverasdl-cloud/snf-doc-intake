@@ -91,6 +91,7 @@ class PathEvaluation:
     api_calls: int = 0
     failed_api_calls: int = 0
     errored_docs: dict[str, str] = field(default_factory=dict)
+    gated_docs: dict[str, list[str]] = field(default_factory=dict)
     records_by_id: dict[str, ExtractionRecord] = field(default_factory=dict)
 
     def record_comparison(
@@ -154,7 +155,7 @@ def _money_equal(got: Any, expected: Any) -> bool:
         return False
 
 
-def _extract_reference_fields(record: ExtractionRecord) -> tuple[str, str, str | None]:
+def _extract_reference_fields(record: ExtractionRecord) -> tuple[str | None, str | None, str | None]:
     doc = record.extracted
     if isinstance(doc, ClaimSummary):
         return doc.claim_number, doc.statement_date, None
@@ -168,16 +169,15 @@ def _gt_reference_fields(gt: dict[str, Any]) -> tuple[str, str, str | None]:
     return gt["remittance_number"], gt["payment_date"], gt.get("eft_trace_number")
 
 
-def _record_errored_document(
+def _record_non_extracted_document(
     ev: PathEvaluation,
     *,
     doc_id: str,
     gt: dict[str, Any],
-    error_message: str,
+    marker: str,
+    record: ExtractionRecord | None = None,
 ) -> None:
-    """Record every expected field of a failed document as ``error`` (never dropped, never correct)."""
-    ev.errored_docs[doc_id] = error_message
-
+    """Record every expected field of an errored or gated document (never dropped, never correct)."""
     for fname in (
         "document_type",
         "facility",
@@ -190,7 +190,7 @@ def _record_errored_document(
         ev.record_comparison(
             doc_id=doc_id,
             field_name=fname,
-            got="error",
+            got=marker,
             expected=gt[fname],
             matched=False,
         )
@@ -199,14 +199,14 @@ def _record_errored_document(
     ev.record_comparison(
         doc_id=doc_id,
         field_name="reference_number",
-        got="error",
+        got=marker,
         expected=exp_ref,
         matched=False,
     )
     ev.record_comparison(
         doc_id=doc_id,
         field_name="document_date",
-        got="error",
+        got=marker,
         expected=exp_doc_date,
         matched=False,
     )
@@ -214,7 +214,7 @@ def _record_errored_document(
         ev.record_comparison(
             doc_id=doc_id,
             field_name="eft_trace_number",
-            got="error",
+            got=marker,
             expected=exp_eft,
             matched=False,
         )
@@ -222,7 +222,7 @@ def _record_errored_document(
     ev.record_comparison(
         doc_id=doc_id,
         field_name="total",
-        got="error",
+        got=marker,
         expected=gt["total"],
         matched=False,
     )
@@ -231,7 +231,7 @@ def _record_errored_document(
     ev.record_comparison(
         doc_id=doc_id,
         field_name="line_items_count",
-        got="error",
+        got=marker,
         expected=len(exp_items),
         matched=False,
     )
@@ -239,47 +239,64 @@ def _record_errored_document(
         ev.record_comparison(
             doc_id=doc_id,
             field_name="line_item.revenue_code",
-            got="error",
+            got=marker,
             expected=f"[{idx}] {exp_item['revenue_code']}",
             matched=False,
         )
         ev.record_comparison(
             doc_id=doc_id,
             field_name="line_item.description",
-            got="error",
+            got=marker,
             expected=f"[{idx}] {exp_item['description']}",
             matched=False,
         )
         ev.record_comparison(
             doc_id=doc_id,
             field_name="line_item.units",
-            got="error",
+            got=marker,
             expected=f"[{idx}] {exp_item['units']}",
             matched=False,
         )
         ev.record_comparison(
             doc_id=doc_id,
             field_name="line_item.amount",
-            got="error",
+            got=marker,
             expected=f"[{idx}] {exp_item['amount']}",
             matched=False,
         )
 
     gt_anomalies = sorted(gt.get("anomalies", []))
-    ev.record_comparison(
-        doc_id=doc_id,
-        field_name="check.needs_review",
-        got="error",
-        expected=bool(gt_anomalies),
-        matched=False,
-    )
-    ev.record_comparison(
-        doc_id=doc_id,
-        field_name="check.anomaly_codes",
-        got="error",
-        expected=gt_anomalies,
-        matched=False,
-    )
+    if record is not None and record.gated:
+        got_codes = sorted(record.checks.codes)
+        ev.record_comparison(
+            doc_id=doc_id,
+            field_name="check.needs_review",
+            got=record.checks.needs_review,
+            expected=bool(gt_anomalies),
+            matched=record.checks.needs_review == bool(gt_anomalies),
+        )
+        ev.record_comparison(
+            doc_id=doc_id,
+            field_name="check.anomaly_codes",
+            got=got_codes,
+            expected=gt_anomalies,
+            matched=set(got_codes) == set(gt_anomalies),
+        )
+    else:
+        ev.record_comparison(
+            doc_id=doc_id,
+            field_name="check.needs_review",
+            got=marker,
+            expected=bool(gt_anomalies),
+            matched=False,
+        )
+        ev.record_comparison(
+            doc_id=doc_id,
+            field_name="check.anomaly_codes",
+            got=marker,
+            expected=gt_anomalies,
+            matched=False,
+        )
 
 
 def evaluate_path(
@@ -298,21 +315,24 @@ def evaluate_path(
         gt = ground_truth[doc_id]
         record = ev.records_by_id.get(doc_id)
         if record is None:
-            _record_errored_document(
+            ev.errored_docs[doc_id] = f"Missing {path} extraction record"
+            _record_non_extracted_document(ev, doc_id=doc_id, gt=gt, marker="error")
+            continue
+
+        if record.gated:
+            ev.gated_docs[doc_id] = list(record.gate_reasons)
+            _record_non_extracted_document(
                 ev,
                 doc_id=doc_id,
                 gt=gt,
-                error_message=f"Missing {path} extraction record",
+                marker="scan_not_readable",
+                record=record,
             )
             continue
 
         if record.extracted is None or record.error is not None:
-            _record_errored_document(
-                ev,
-                doc_id=doc_id,
-                gt=gt,
-                error_message=record.error or "Unknown extraction error",
-            )
+            ev.errored_docs[doc_id] = record.error or "Unknown extraction error"
+            _record_non_extracted_document(ev, doc_id=doc_id, gt=gt, marker="error")
             continue
 
         doc = record.extracted
@@ -456,7 +476,11 @@ def _md_escape(value: Any) -> str:
 
 
 def _format_check_cell(record: ExtractionRecord | None) -> str:
-    if record is None or record.extracted is None or record.error is not None:
+    if record is None:
+        return "error"
+    if record.gated:
+        return "True (scan_not_readable)"
+    if record.extracted is None or record.error is not None:
         return "error"
     if record.checks.codes:
         return f"{record.checks.needs_review} ({', '.join(record.checks.codes)})"
@@ -470,6 +494,7 @@ def format_evaluation_report(
     ground_truth: dict[str, dict[str, Any]],
     model_name: str,
     run_date: str | None = None,
+    title: str = "Extraction Evaluation Baseline (M2)",
 ) -> str:
     """Format the side-by-side evaluation table, check comparison, and mismatch listing."""
     effective_date = run_date or date.today().isoformat()
@@ -478,12 +503,13 @@ def format_evaluation_report(
     doc_count = len(ground_truth)
 
     lines: list[str] = [
-        "# Extraction Evaluation Baseline (M2)",
+        f"# {title}",
         "",
         f"- **Date:** {effective_date}",
         f"- **Model (`GEMINI_MODEL`):** `{model_name}`",
         f"- **Documents evaluated:** {doc_count}",
-        f"- **API calls:** {total_api_calls} total ({ocr_eval.api_calls} OCR path + {image_eval.api_calls} direct-image path; 2 calls per document per path: classify + extract)",
+        f"- **API calls:** {total_api_calls} total ({ocr_eval.api_calls} OCR path + {image_eval.api_calls} direct-image path; 2 calls per non-gated document per path: classify + extract)",
+        f"- **OCR readability gate:** stopped {len(ocr_eval.gated_docs)}/{doc_count} documents before calling the model (0 API calls for gated docs)",
         f"- **Failed API calls:** {total_failed_calls} ({ocr_eval.failed_api_calls} OCR path + {image_eval.failed_api_calls} direct-image path); errored documents: {len(ocr_eval.errored_docs)} OCR, {len(image_eval.errored_docs)} image",
         "- **Sampling note:** This is a single run with the model's default temperature, so these numbers represent one sample.",
         "",
@@ -529,6 +555,20 @@ def format_evaluation_report(
 
     if not any_flagged:
         lines.append("| — | none | none | none |")
+
+    # OCR readability gate summary (if any)
+    if ocr_eval.gated_docs:
+        lines.extend(
+            [
+                "",
+                "## OCR readability gate stops",
+                "",
+                "| Doc ID | Reason | Missing anchors |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for doc_id, reasons in sorted(ocr_eval.gated_docs.items()):
+            lines.append(f"| `{doc_id}` | `scan not readable` | {_md_escape(', '.join(reasons))} |")
 
     # Errored documents summary (if any)
     if ocr_eval.errored_docs or image_eval.errored_docs:
@@ -579,6 +619,7 @@ def run_evaluation(
     max_retries: int = DEFAULT_MAX_RETRIES,
     retry_base_delay: float = DEFAULT_RETRY_BASE_DELAY_SECONDS,
     progress: bool = False,
+    title: str = "Extraction Evaluation Baseline (M2)",
 ) -> tuple[PathEvaluation, PathEvaluation, str]:
     """Execute both extraction paths, compare with ground truth, and return the report."""
     ground_truth = load_ground_truth(ground_truth_dir)
@@ -609,6 +650,7 @@ def run_evaluation(
         ground_truth=ground_truth,
         model_name=model_name,
         run_date=run_date,
+        title=title,
     )
     return ocr_eval, image_eval, report
 
@@ -621,6 +663,12 @@ def main() -> None:
     parser.add_argument("--scans-dir", type=Path, default=DEFAULT_SCANS_DIR)
     parser.add_argument("--ground-truth-dir", type=Path, default=DEFAULT_GROUND_TRUTH_DIR)
     parser.add_argument("--db-path", type=Path, default=DEFAULT_DB_PATH)
+    parser.add_argument(
+        "--title",
+        type=str,
+        default="Extraction Evaluation Baseline (M2)",
+        help="Markdown heading for the evaluation report.",
+    )
     parser.add_argument(
         "--save-report",
         type=Path,
@@ -640,6 +688,7 @@ def main() -> None:
         ground_truth_dir=args.ground_truth_dir,
         db_path=args.db_path,
         progress=True,
+        title=args.title,
     )
     print(report)
     if args.save_report is not None:

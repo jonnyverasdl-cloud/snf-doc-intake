@@ -48,6 +48,30 @@ def _fake_model_from_sequence(tool_responses: list[tuple[str, dict[str, Any]]]) 
     return FakeStructuredChatModel(messages=iter(messages))
 
 
+_READABLE_CLAIM_OCR = (
+    "SKILLED NURSING FACILITY - CLAIM SUMMARY\n"
+    "Institutional Billing Statement | Document ID: CLM-001\n"
+    "Facility: Birchwood Skilled Nursing Center   Claim Number: CLM-2026-1001\n"
+    "Patient Name: Frederick Davenport            Statement Date: 2026-02-17\n"
+    "Member ID: SNF-598502-BG                     Service Start Date: 2026-02-06\n"
+    "Payer: Midwest Mutual Health Plan            Service End Date: 2026-02-13\n"
+    "0191 Subacute Skilled Nursing Level I 10 $4,000.00\n"
+    "0420 Physical Therapy - Visit 2 $350.50\n"
+    "TOTAL BILLED CHARGES: $4,350.50\n"
+)
+
+_READABLE_REMIT_OCR = (
+    "ELECTRONIC REMITTANCE ADVICE (ERA)\n"
+    "Payer Payment Notice | Document ID: REM-006\n"
+    "Payer: Great Lakes Benefit Trust             Remittance Number: ERA-2026-5001\n"
+    "Payee Facility: Maple Ridge Rehabilitation   Payment Date: 2026-06-07\n"
+    "Patient Name: Irene Granger                  EFT Trace Number: EFT-840137\n"
+    "Member ID: SNF-9421-X                        Service Dates: 2026-05-18 to 2026-05-26\n"
+    "0191 Subacute Skilled Nursing Level I 8 $2,500.00\n"
+    "TOTAL PAID AMOUNT: $2,500.00\n"
+)
+
+
 def _sample_claim_dict(**overrides: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
         "document_type": "claim_summary",
@@ -188,7 +212,7 @@ def test_extract_ocr_and_image_paths_with_fake_chat_model(tmp_path: Path) -> Non
     )
     ocr_rec = extract.extract_from_ocr_text(
         doc_id="CLM-001",
-        ocr_text="SKILLED NURSING FACILITY - CLAIM SUMMARY\nPatient Name: Frederick Davenport",
+        ocr_text=_READABLE_CLAIM_OCR,
         model=fake_ocr_model,
     )
     assert ocr_rec.path == "ocr"
@@ -282,14 +306,14 @@ def test_evaluate_offline_produces_side_by_side_table_and_mismatches(tmp_path: P
     gt_claim["doc_id"] = "CLM-001"
     gt_claim["anomalies"] = []
     (gt_dir / "CLM-001.json").write_text(json.dumps(gt_claim), encoding="utf-8")
-    (ocr_dir / "CLM-001.txt").write_text("OCR text for CLM-001", encoding="utf-8")
+    (ocr_dir / "CLM-001.txt").write_text(_READABLE_CLAIM_OCR, encoding="utf-8")
     Image.new("RGB", (40, 40), color=(240, 240, 240)).save(scans_dir / "CLM-001.png")
 
     gt_remit = _sample_remittance_dict(member_id="SNF-9421-X")
     gt_remit["doc_id"] = "REM-006"
     gt_remit["anomalies"] = ["invalid_member_id_format"]
     (gt_dir / "REM-006.json").write_text(json.dumps(gt_remit), encoding="utf-8")
-    (ocr_dir / "REM-006.txt").write_text("OCR text for REM-006", encoding="utf-8")
+    (ocr_dir / "REM-006.txt").write_text(_READABLE_REMIT_OCR, encoding="utf-8")
     Image.new("RGB", (40, 40), color=(240, 240, 240)).save(scans_dir / "REM-006.png")
 
     # Simulate 1 OCR typo ("Level |" instead of "Level I") while image path gets 100%
@@ -373,7 +397,7 @@ def test_rate_limit_retries_and_counts_failed_calls() -> None:
 
     rec = extract.extract_from_ocr_text(
         doc_id="CLM-001",
-        ocr_text="sample text",
+        ocr_text=_READABLE_CLAIM_OCR,
         model=model,
         max_retries=3,
         retry_base_delay=0.0,
@@ -398,14 +422,14 @@ def test_persistent_api_error_is_recorded_never_dropped_and_never_counted_correc
     gt_claim["doc_id"] = "CLM-001"
     gt_claim["anomalies"] = []
     (gt_dir / "CLM-001.json").write_text(json.dumps(gt_claim), encoding="utf-8")
-    (ocr_dir / "CLM-001.txt").write_text("OCR text for CLM-001", encoding="utf-8")
+    (ocr_dir / "CLM-001.txt").write_text(_READABLE_CLAIM_OCR, encoding="utf-8")
     Image.new("RGB", (40, 40), color=(240, 240, 240)).save(scans_dir / "CLM-001.png")
 
     gt_remit = _sample_remittance_dict()
     gt_remit["doc_id"] = "REM-001"
     gt_remit["anomalies"] = []
     (gt_dir / "REM-001.json").write_text(json.dumps(gt_remit), encoding="utf-8")
-    (ocr_dir / "REM-001.txt").write_text("OCR text for REM-001", encoding="utf-8")
+    (ocr_dir / "REM-001.txt").write_text(_READABLE_REMIT_OCR, encoding="utf-8")
     Image.new("RGB", (40, 40), color=(240, 240, 240)).save(scans_dir / "REM-001.png")
 
     # CLM-001 OCR fails permanently (non-rate-limit error); REM-001 OCR and both image docs succeed
@@ -452,6 +476,110 @@ def test_persistent_api_error_is_recorded_never_dropped_and_never_counted_correc
     assert "| `ocr` | `CLM-001` | `document_type` | `error` | `claim_summary` |" in report
     assert "Failed API calls:** 1" in report
     assert "## Extraction errors" in report
+
+
+def test_nullable_schemas_and_null_required_field_checks() -> None:
+    partial_claim = schemas.ClaimSummary.model_validate(
+        _sample_claim_dict(
+            payer=None,
+            total=None,
+            line_items=[
+                {
+                    "revenue_code": "0191",
+                    "description": "Subacute Skilled Nursing Level I",
+                    "units": None,
+                    "amount": 4000.00,
+                }
+            ],
+        )
+    )
+    assert partial_claim.payer is None
+    assert partial_claim.total is None
+    assert partial_claim.line_items[0].units is None
+
+    result = checks.run_checks(partial_claim)
+    assert result.needs_review is True
+    assert result.codes.count("missing_required_field") == 3
+    joined = "\n".join(result.reasons)
+    assert "'payer'" in joined
+    assert "'total'" in joined
+    assert "'line_items[0].units'" in joined
+
+
+def test_ocr_readability_gate_blocks_unreadable_text_without_calling_model(tmp_path: Path) -> None:
+    # A model that explodes if invoked — proving the gate never calls the model
+    exploding_model = _FlakyStructuredChatModel(
+        messages=iter([]),
+        scripted_events=[AssertionError("Model must not be called for gated OCR text")],
+    )
+
+    rec_short = extract.extract_from_ocr_text(
+        doc_id="CLM-005",
+        ocr_text="13 chars only",
+        model=exploding_model,
+    )
+    assert rec_short.gated is True
+    assert rec_short.extracted is None
+    assert rec_short.api_calls == 0
+    assert rec_short.failed_api_calls == 0
+    assert rec_short.checks.needs_review is True
+    assert rec_short.checks.reasons == ["scan not readable"]
+    assert rec_short.checks.codes == ["scan_not_readable"]
+
+    # Long text that still lacks billing anchors (no dates, amounts, total, or payer)
+    rec_no_anchors = extract.extract_from_ocr_text(
+        doc_id="CLM-003",
+        ocr_text="garbled noise text " * 30,
+        model=exploding_model,
+    )
+    assert rec_no_anchors.gated is True
+    assert rec_no_anchors.api_calls == 0
+    assert rec_no_anchors.checks.reasons == ["scan not readable"]
+
+    # Verify SQLite persistence and evaluate.py report handling for gated docs
+    ocr_dir = tmp_path / "ocr"
+    scans_dir = tmp_path / "scans"
+    gt_dir = tmp_path / "ground_truth"
+    db_path = tmp_path / "intake.db"
+    for d in (ocr_dir, scans_dir, gt_dir):
+        d.mkdir()
+
+    gt_claim = _sample_claim_dict()
+    gt_claim["doc_id"] = "CLM-001"
+    gt_claim["anomalies"] = []
+    (gt_dir / "CLM-001.json").write_text(json.dumps(gt_claim), encoding="utf-8")
+    (ocr_dir / "CLM-001.txt").write_text("unreadable fax fragment", encoding="utf-8")
+    Image.new("RGB", (40, 40), color=(240, 240, 240)).save(scans_dir / "CLM-001.png")
+
+    # Model only gets called for the direct-image path (2 calls), 0 for OCR path
+    img_only_model = _fake_model_from_sequence(
+        [
+            ("DocumentKind", {"document_type": "claim_summary"}),
+            ("ClaimSummary", _sample_claim_dict()),
+        ]
+    )
+    ocr_ev, img_ev, report = evaluate.run_evaluation(
+        model=img_only_model,
+        model_name="fake-gate-model",
+        ocr_dir=ocr_dir,
+        scans_dir=scans_dir,
+        ground_truth_dir=gt_dir,
+        db_path=db_path,
+        run_date="2026-12-01",
+    )
+    assert ocr_ev.api_calls == 0
+    assert img_ev.api_calls == 2
+    assert "CLM-001" in ocr_ev.gated_docs
+    assert ocr_ev.scores["facility"].total == 1
+    assert ocr_ev.scores["facility"].correct == 0
+    assert "OCR readability gate:** stopped 1/1" in report
+    assert "## OCR readability gate stops" in report
+    assert "| `ocr` | `CLM-001` | `facility` | `scan_not_readable` |" in report
+
+    rows = store.fetch_extractions(db_path=db_path, path="ocr")
+    assert len(rows) == 1
+    assert rows[0]["needs_review"] is True
+    assert rows[0]["review_reasons"] == ["scan not readable"]
 
 
 @pytest.mark.live

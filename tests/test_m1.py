@@ -117,6 +117,28 @@ def test_render_scanned_png_applies_nonzero_rotation_and_degradation(tmp_path: P
     assert png_path.is_file()
 
 
+def test_generate_hard_scans_writes_12_low_dpi_fax_scans(tmp_path: Path) -> None:
+    make_docs.generate_all_documents(output_dir=tmp_path, seed=make_docs.DEFAULT_SEED)
+    meta = make_docs.generate_hard_scans(output_dir=tmp_path, seed=make_docs.DEFAULT_SEED)
+
+    assert len(meta) == 12
+    hard_pngs = sorted((tmp_path / "scans_hard").glob("*.png"))
+    assert len(hard_pngs) == 12
+
+    mark_kinds = {m["mark_kind"] for m in meta}
+    assert mark_kinds == {"stamp", "handwriting"}
+    for m in meta:
+        assert m["dpi"] == make_docs.HARD_SCAN_DPI
+        assert abs(m["angle_deg"]) >= 2.5
+        assert m["noise_sigma"] >= 14.0
+
+    # ~100 DPI letter image is roughly 850x1100 (smaller than 200 DPI baseline)
+    with Image.open(hard_pngs[0]) as img:
+        assert img.mode == "RGB"
+        assert 750 <= img.width <= 950
+        assert 1000 <= img.height <= 1200
+
+
 def test_ocr_directory_writes_raw_text_files_offline(tmp_path: Path) -> None:
     scans_dir = tmp_path / "scans"
     ocr_dir = tmp_path / "ocr"
