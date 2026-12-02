@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date
+from typing import Any
 
 from schemas import ClaimSummary, ExtractedDocument
 
@@ -193,3 +194,93 @@ def run_checks(doc: ExtractedDocument) -> CheckResult:
         )
 
     return CheckResult(needs_review=bool(failures), failures=failures)
+
+
+_CROSS_PATH_TOP_FIELDS = (
+    "document_type",
+    "claim_number",
+    "statement_date",
+    "remittance_number",
+    "payment_date",
+    "eft_trace_number",
+    "facility",
+    "patient_name",
+    "member_id",
+    "payer",
+    "service_start_date",
+    "service_end_date",
+    "total",
+)
+
+_CROSS_PATH_LINE_FIELDS = ("revenue_code", "description", "units", "amount")
+
+
+def _values_agree(field_name: str, ocr_val: Any, image_val: Any) -> bool:
+    if ocr_val is None and image_val is None:
+        return True
+    if ocr_val is None or image_val is None:
+        return False
+    if field_name in ("total", "amount"):
+        try:
+            return round(float(ocr_val), 2) == round(float(image_val), 2)
+        except (TypeError, ValueError):
+            return ocr_val == image_val
+    if isinstance(ocr_val, str) and isinstance(image_val, str):
+        return ocr_val.strip() == image_val.strip()
+    return ocr_val == image_val
+
+
+def compare_cross_path(
+    ocr_extracted: dict[str, Any],
+    image_extracted: dict[str, Any],
+) -> list[CheckFailure]:
+    """Compare OCR-path and image-path extracted dicts field by field.
+
+    Never picks a winner and never alters either dict. Returns one
+    ``CheckFailure(code="cross_path_disagreement", reason=...)`` per disagreement.
+    """
+    failures: list[CheckFailure] = []
+
+    for field_name in _CROSS_PATH_TOP_FIELDS:
+        if field_name not in ocr_extracted and field_name not in image_extracted:
+            continue
+        ocr_val = ocr_extracted.get(field_name)
+        image_val = image_extracted.get(field_name)
+        if not _values_agree(field_name, ocr_val, image_val):
+            failures.append(
+                CheckFailure(
+                    code="cross_path_disagreement",
+                    reason=f"{field_name}: OCR path says {ocr_val}, image path says {image_val}",
+                )
+            )
+
+    ocr_items = ocr_extracted.get("line_items") or []
+    image_items = image_extracted.get("line_items") or []
+    if len(ocr_items) != len(image_items):
+        failures.append(
+            CheckFailure(
+                code="cross_path_disagreement",
+                reason=f"line_items_count: OCR path says {len(ocr_items)}, image path says {len(image_items)}",
+            )
+        )
+
+    max_lines = max(len(ocr_items), len(image_items))
+    for idx in range(max_lines):
+        line_num = idx + 1
+        ocr_item = ocr_items[idx] if idx < len(ocr_items) else None
+        image_item = image_items[idx] if idx < len(image_items) else None
+        for item_field in _CROSS_PATH_LINE_FIELDS:
+            ocr_val = ocr_item.get(item_field) if isinstance(ocr_item, dict) else None
+            image_val = image_item.get(item_field) if isinstance(image_item, dict) else None
+            if not _values_agree(item_field, ocr_val, image_val):
+                failures.append(
+                    CheckFailure(
+                        code="cross_path_disagreement",
+                        reason=(
+                            f"{item_field} on line {line_num}: "
+                            f"OCR path says {ocr_val}, image path says {image_val}"
+                        ),
+                    )
+                )
+
+    return failures

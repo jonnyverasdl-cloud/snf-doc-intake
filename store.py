@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from checks import CheckResult
+from checks import CheckFailure, CheckResult, compare_cross_path
 from schemas import ExtractedDocument
 
 DEFAULT_DB_PATH = Path("data/intake.db")
@@ -138,3 +139,107 @@ def fetch_extractions(
         item["check_codes"] = json.loads(item["check_codes_json"])
         results.append(item)
     return results
+
+
+def _is_non_comparable_row(row: dict[str, Any]) -> bool:
+    """Return True if a row is gated ('scan not readable') or errored and cannot be compared."""
+    doc_type = row.get("document_type")
+    codes = set(row.get("check_codes", []))
+    return (
+        doc_type in ("unreadable", "error")
+        or "scan_not_readable" in codes
+        or "extraction_error" in codes
+        or not row.get("extracted")
+    )
+
+
+def apply_cross_path_checks(db_path: Path = DEFAULT_DB_PATH) -> dict[str, list[CheckFailure]]:
+    """Compare OCR-path and image-path records per document in SQLite without changing stored values.
+
+    - Any field disagreement sets ``needs_review=1`` on BOTH records and appends the
+      disagreement reasons naming the field and both values.
+    - Never picks a winner and never modifies any extracted field column or ``extracted_json``.
+    - Gated (``scan not readable``) or errored records are skipped and left untouched.
+    - Idempotent: re-running replaces any prior ``cross_path_disagreement`` entries cleanly.
+
+    Returns a mapping ``{doc_id: [CheckFailure, ...]}`` for documents with disagreements.
+    """
+    rows = fetch_extractions(db_path=db_path)
+    by_doc: dict[str, dict[str, dict[str, Any]]] = {}
+    for row in rows:
+        by_doc.setdefault(row["doc_id"], {})[row["path"]] = row
+
+    disagreements_by_doc: dict[str, list[CheckFailure]] = {}
+
+    with sqlite3.connect(db_path) as conn:
+        for doc_id in sorted(by_doc.keys()):
+            pair = by_doc[doc_id]
+            ocr_row = pair.get("ocr")
+            img_row = pair.get("image")
+            if ocr_row is None or img_row is None:
+                continue
+            if _is_non_comparable_row(ocr_row) or _is_non_comparable_row(img_row):
+                continue
+
+            failures = compare_cross_path(ocr_row["extracted"], img_row["extracted"])
+            if failures:
+                disagreements_by_doc[doc_id] = failures
+
+            for row in (ocr_row, img_row):
+                # Keep all non-cross-path reasons/codes intact; replace only cross_path_disagreement entries
+                kept_pairs = [
+                    (code, reason)
+                    for code, reason in zip(row["check_codes"], row["review_reasons"])
+                    if code != "cross_path_disagreement"
+                ]
+                new_codes = [c for c, _ in kept_pairs] + [f.code for f in failures]
+                new_reasons = [r for _, r in kept_pairs] + [f.reason for f in failures]
+                new_needs_review = 1 if new_codes else 0
+
+                conn.execute(
+                    """
+                    UPDATE extractions
+                    SET needs_review = ?,
+                        review_reasons_json = ?,
+                        check_codes_json = ?
+                    WHERE doc_id = ? AND path = ?
+                    """,
+                    (
+                        new_needs_review,
+                        json.dumps(new_reasons),
+                        json.dumps(new_codes),
+                        doc_id,
+                        row["path"],
+                    ),
+                )
+        conn.commit()
+
+    return disagreements_by_doc
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="SQLite extraction store utilities.")
+    parser.add_argument(
+        "--db-path",
+        type=Path,
+        default=DEFAULT_DB_PATH,
+        help=f"Path to SQLite store (default: {DEFAULT_DB_PATH})",
+    )
+    parser.add_argument(
+        "--cross-path",
+        action="store_true",
+        help="Run cross-path (OCR vs. image) agreement checks on existing stored extractions.",
+    )
+    args = parser.parse_args()
+
+    if args.cross_path:
+        disagreements = apply_cross_path_checks(db_path=args.db_path)
+        print(f"Cross-path check complete on '{args.db_path}': {len(disagreements)} documents flagged.")
+        for doc_id, failures in sorted(disagreements.items()):
+            print(f"  {doc_id} ({len(failures)} disagreements):")
+            for f in failures:
+                print(f"    - {f.reason}")
+
+
+if __name__ == "__main__":
+    main()

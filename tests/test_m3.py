@@ -340,6 +340,128 @@ def test_agent_keeps_conversation_history_within_thread(tmp_path: Path) -> None:
     assert "Documents needing review: CLM-006 and REM-006." in turn2_prompt_text
 
 
+def _make_claim_for_cross_path(*, units_line1: int = 11) -> schemas.ClaimSummary:
+    return schemas.ClaimSummary(
+        claim_number="CLM-2026-1005",
+        statement_date="2026-04-20",
+        facility="Birchwood Skilled Nursing Center",
+        patient_name="Gladys Fairchild",
+        member_id="SNF-712345-KL",
+        payer="Midwest Mutual Health Plan",
+        service_start_date="2026-04-08",
+        service_end_date="2026-04-18",
+        line_items=[
+            schemas.LineItem(
+                revenue_code="0191",
+                description="Subacute Skilled Nursing Level I",
+                units=units_line1,
+                amount=4400.00,
+            ),
+            schemas.LineItem(
+                revenue_code="0420",
+                description="Physical Therapy - Visit",
+                units=4,
+                amount=600.00,
+            ),
+        ],
+        total=5000.00,
+    )
+
+
+def test_cross_path_disagreement_flags_both_without_mutating_values(tmp_path: Path) -> None:
+    db_path = tmp_path / "intake.db"
+    ocr_doc = _make_claim_for_cross_path(units_line1=16)
+    img_doc = _make_claim_for_cross_path(units_line1=11)
+
+    store.save_extraction(
+        doc_id="CLM-005", path="ocr", extracted=ocr_doc, checks=checks.run_checks(ocr_doc), db_path=db_path
+    )
+    store.save_extraction(
+        doc_id="CLM-005", path="image", extracted=img_doc, checks=checks.run_checks(img_doc), db_path=db_path
+    )
+
+    # Before cross-path check, both passed single-path checks silently
+    assert all(not r["needs_review"] for r in store.fetch_extractions(db_path=db_path))
+
+    disagreements = store.apply_cross_path_checks(db_path=db_path)
+    assert list(disagreements.keys()) == ["CLM-005"]
+    expected_reason = "units on line 1: OCR path says 16, image path says 11"
+    assert [f.reason for f in disagreements["CLM-005"]] == [expected_reason]
+
+    rows = {r["path"]: r for r in store.fetch_extractions(db_path=db_path)}
+    assert rows["ocr"]["needs_review"] is True
+    assert rows["image"]["needs_review"] is True
+    assert rows["ocr"]["review_reasons"] == [expected_reason]
+    assert rows["image"]["review_reasons"] == [expected_reason]
+    assert rows["ocr"]["check_codes"] == ["cross_path_disagreement"]
+    assert rows["image"]["check_codes"] == ["cross_path_disagreement"]
+
+    # Rule 4: never pick a winner and never change stored values
+    assert rows["ocr"]["extracted"]["line_items"][0]["units"] == 16
+    assert rows["image"]["extracted"]["line_items"][0]["units"] == 11
+
+    # Idempotent if re-run
+    store.apply_cross_path_checks(db_path=db_path)
+    rows_again = {r["path"]: r for r in store.fetch_extractions(db_path=db_path)}
+    assert rows_again["ocr"]["review_reasons"] == [expected_reason]
+    assert rows_again["image"]["review_reasons"] == [expected_reason]
+
+
+def test_cross_path_agreement_keeps_both_clean(tmp_path: Path) -> None:
+    db_path = tmp_path / "intake.db"
+    doc = _make_claim_for_cross_path(units_line1=11)
+
+    store.save_extraction(
+        doc_id="CLM-005", path="ocr", extracted=doc, checks=checks.run_checks(doc), db_path=db_path
+    )
+    store.save_extraction(
+        doc_id="CLM-005", path="image", extracted=doc, checks=checks.run_checks(doc), db_path=db_path
+    )
+
+    disagreements = store.apply_cross_path_checks(db_path=db_path)
+    assert disagreements == {}
+
+    rows = {r["path"]: r for r in store.fetch_extractions(db_path=db_path)}
+    assert rows["ocr"]["needs_review"] is False
+    assert rows["image"]["needs_review"] is False
+    assert rows["ocr"]["review_reasons"] == []
+    assert rows["image"]["review_reasons"] == []
+
+
+def test_cross_path_skips_gated_document_and_keeps_scan_not_readable(tmp_path: Path) -> None:
+    db_path = tmp_path / "intake.db"
+    gated_checks = checks.CheckResult(
+        needs_review=True,
+        failures=[checks.CheckFailure(code="scan_not_readable", reason="scan not readable")],
+    )
+    store.save_extraction(
+        doc_id="REM-006",
+        path="ocr",
+        extracted=None,
+        checks=gated_checks,
+        db_path=db_path,
+        raw_ocr_text="unreadable fragment",
+    )
+    img_doc = _make_claim_for_cross_path(units_line1=11)
+    store.save_extraction(
+        doc_id="REM-006",
+        path="image",
+        extracted=img_doc,
+        checks=checks.run_checks(img_doc),
+        db_path=db_path,
+    )
+
+    disagreements = store.apply_cross_path_checks(db_path=db_path)
+    assert disagreements == {}
+
+    rows = {r["path"]: r for r in store.fetch_extractions(db_path=db_path)}
+    assert rows["ocr"]["needs_review"] is True
+    assert rows["ocr"]["review_reasons"] == ["scan not readable"]
+    assert rows["ocr"]["check_codes"] == ["scan_not_readable"]
+    assert rows["image"]["needs_review"] is False
+    assert rows["image"]["review_reasons"] == []
+
+
 @pytest.mark.live
 def test_live_agent_lists_needs_review_and_handles_gated_doc() -> None:
     """Opt-in live test (`pytest -m live`): runs create_agent over data/intake.db."""
