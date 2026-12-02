@@ -1,0 +1,474 @@
+"""Tests for M2: Pydantic schemas, deterministic checks, SQLite storage, extraction, and evaluation.
+
+Rule 3: Default tests are 100% offline using ``GenericFakeChatModel`` (no key, no network).
+Live Gemini tests are marked ``@pytest.mark.live`` and opt-in via ``pytest -m live``.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage
+from PIL import Image
+
+import checks
+import evaluate
+import extract
+import schemas
+import store
+
+
+class FakeStructuredChatModel(GenericFakeChatModel):
+    """Offline fake chat model that supports ``bind_tools`` -> ``with_structured_output``."""
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+        return self
+
+
+def _fake_model_from_sequence(tool_responses: list[tuple[str, dict[str, Any]]]) -> FakeStructuredChatModel:
+    """Build an offline LangChain fake chat model yielding structured tool-call responses."""
+    messages = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": tool_name,
+                    "args": payload,
+                    "id": f"call_{idx}",
+                    "type": "tool_call",
+                }
+            ],
+        )
+        for idx, (tool_name, payload) in enumerate(tool_responses, start=1)
+    ]
+    return FakeStructuredChatModel(messages=iter(messages))
+
+
+def _sample_claim_dict(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "document_type": "claim_summary",
+        "claim_number": "CLM-2026-1001",
+        "statement_date": "2026-02-17",
+        "facility": "Birchwood Skilled Nursing Center",
+        "patient_name": "Frederick Davenport",
+        "member_id": "SNF-598502-BG",
+        "payer": "Midwest Mutual Health Plan",
+        "service_start_date": "2026-02-06",
+        "service_end_date": "2026-02-13",
+        "line_items": [
+            {
+                "revenue_code": "0191",
+                "description": "Subacute Skilled Nursing Level I",
+                "units": 10,
+                "amount": 4000.00,
+            },
+            {
+                "revenue_code": "0420",
+                "description": "Physical Therapy - Visit",
+                "units": 2,
+                "amount": 350.50,
+            },
+        ],
+        "total": 4350.50,
+    }
+    base.update(overrides)
+    return base
+
+
+def _sample_remittance_dict(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "document_type": "remittance_advice",
+        "remittance_number": "ERA-2026-5001",
+        "payment_date": "2026-06-07",
+        "eft_trace_number": "EFT-840137",
+        "facility": "Maple Ridge Rehabilitation & Nursing",
+        "patient_name": "Irene Granger",
+        "member_id": "SNF-110086-BF",
+        "payer": "Great Lakes Benefit Trust",
+        "service_start_date": "2026-05-18",
+        "service_end_date": "2026-05-26",
+        "line_items": [
+            {
+                "revenue_code": "0191",
+                "description": "Subacute Skilled Nursing Level I",
+                "units": 8,
+                "amount": 2500.00,
+            }
+        ],
+        "total": 2500.00,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_schemas_have_no_anomalies_field() -> None:
+    for model_cls in (
+        schemas.DocumentKind,
+        schemas.LineItem,
+        schemas.ClaimSummary,
+        schemas.RemittanceAdvice,
+    ):
+        assert "anomalies" not in model_cls.model_fields
+
+
+def test_extract_module_never_references_ground_truth() -> None:
+    source = Path(extract.__file__).read_text(encoding="utf-8")
+    # Strip docstring comment explaining the rule, verify no code references ground_truth
+    code_lines = [
+        line for line in source.splitlines() if not line.strip().startswith(("-", "#", '"', "'"))
+    ]
+    assert "ground_truth" not in "\n".join(code_lines)
+
+
+def test_checks_pass_on_valid_claim_and_remittance() -> None:
+    claim = schemas.ClaimSummary.model_validate(_sample_claim_dict())
+    remit = schemas.RemittanceAdvice.model_validate(_sample_remittance_dict())
+
+    assert checks.run_checks(claim).needs_review is False
+    assert checks.run_checks(remit).needs_review is False
+
+
+def test_checks_flag_total_mismatch_without_modifying_doc() -> None:
+    claim = schemas.ClaimSummary.model_validate(_sample_claim_dict(total=4475.50))
+    result = checks.run_checks(claim)
+
+    assert result.needs_review is True
+    assert result.codes == ["line_items_total_mismatch"]
+    assert "$4,350.50" in result.reasons[0]
+    assert "$4,475.50" in result.reasons[0]
+    # Rule 4: never mutate the extracted total to make the check pass
+    assert claim.total == 4475.50
+
+
+def test_checks_flag_date_order_and_invalid_calendar_date() -> None:
+    reversed_doc = schemas.RemittanceAdvice.model_validate(
+        _sample_remittance_dict(service_start_date="2026-05-26", service_end_date="2026-05-18")
+    )
+    rev_result = checks.run_checks(reversed_doc)
+    assert rev_result.needs_review is True
+    assert rev_result.codes == ["service_dates_out_of_order"]
+    assert reversed_doc.service_start_date == "2026-05-26"
+
+    impossible_date = schemas.ClaimSummary.model_validate(
+        _sample_claim_dict(service_start_date="2026-02-30")
+    )
+    inv_result = checks.run_checks(impossible_date)
+    assert inv_result.needs_review is True
+    assert "invalid_service_date" in inv_result.codes
+
+
+def test_checks_flag_invalid_member_id_and_empty_line_items() -> None:
+    bad_member = schemas.RemittanceAdvice.model_validate(
+        _sample_remittance_dict(member_id="SNF-9421-X")
+    )
+    res_member = checks.run_checks(bad_member)
+    assert res_member.needs_review is True
+    assert res_member.codes == ["invalid_member_id_format"]
+    assert bad_member.member_id == "SNF-9421-X"
+
+    no_lines = schemas.ClaimSummary.model_validate(_sample_claim_dict(line_items=[]))
+    res_lines = checks.run_checks(no_lines)
+    assert res_lines.needs_review is True
+    assert "missing_line_items" in res_lines.codes
+
+
+def test_extract_ocr_and_image_paths_with_fake_chat_model(tmp_path: Path) -> None:
+    claim_payload = _sample_claim_dict()
+    remit_payload = _sample_remittance_dict(member_id="SNF-9421-X")
+
+    fake_ocr_model = _fake_model_from_sequence(
+        [
+            ("DocumentKind", {"document_type": "claim_summary"}),
+            ("ClaimSummary", claim_payload),
+        ]
+    )
+    ocr_rec = extract.extract_from_ocr_text(
+        doc_id="CLM-001",
+        ocr_text="SKILLED NURSING FACILITY - CLAIM SUMMARY\nPatient Name: Frederick Davenport",
+        model=fake_ocr_model,
+    )
+    assert ocr_rec.path == "ocr"
+    assert ocr_rec.api_calls == 2
+    assert isinstance(ocr_rec.extracted, schemas.ClaimSummary)
+    assert ocr_rec.checks.needs_review is False
+
+    png_path = tmp_path / "REM-006.png"
+    Image.new("RGB", (64, 64), color=(235, 235, 235)).save(png_path)
+    fake_img_model = _fake_model_from_sequence(
+        [
+            ("DocumentKind", {"document_type": "remittance_advice"}),
+            ("RemittanceAdvice", remit_payload),
+        ]
+    )
+    img_rec = extract.extract_from_image(
+        doc_id="REM-006",
+        image_path=png_path,
+        model=fake_img_model,
+    )
+    assert img_rec.path == "image"
+    assert img_rec.api_calls == 2
+    assert isinstance(img_rec.extracted, schemas.RemittanceAdvice)
+    assert img_rec.checks.needs_review is True
+    assert img_rec.checks.codes == ["invalid_member_id_format"]
+
+
+def test_build_image_message_uses_langchain_v1_standard_image_block(tmp_path: Path) -> None:
+    png_path = tmp_path / "doc.png"
+    Image.new("RGB", (32, 32), color=(200, 200, 200)).save(png_path)
+
+    msg = extract._build_image_message("Read this scan.", png_path)
+    assert isinstance(msg.content, list)
+    assert msg.content[0] == {"type": "text", "text": "Read this scan."}
+    assert msg.content[1]["type"] == "image"
+    assert msg.content[1]["mime_type"] == "image/png"
+    assert isinstance(msg.content[1]["base64"], str) and len(msg.content[1]["base64"]) > 20
+
+
+def test_load_gemini_model_name_reads_dotenv_and_never_leaks_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("GOOGLE_API_KEY=dummy-secret-value\nGEMINI_MODEL=test-model-x\n", encoding="utf-8")
+
+    assert extract.load_gemini_model_name(dotenv_path=env_file) == "test-model-x"
+
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    env_missing_model = tmp_path / ".env.nomodel"
+    env_missing_model.write_text("GOOGLE_API_KEY=dummy-secret-value\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="GEMINI_MODEL") as exc_info:
+        extract.load_gemini_model_name(dotenv_path=env_missing_model)
+    assert "dummy-secret-value" not in str(exc_info.value)
+
+
+def test_sqlite_store_persists_needs_review_and_reasons(tmp_path: Path) -> None:
+    db_path = tmp_path / "intake.db"
+    doc = schemas.ClaimSummary.model_validate(_sample_claim_dict(total=9999.99))
+    chk = checks.run_checks(doc)
+
+    store.save_extraction(
+        doc_id="CLM-006",
+        path="ocr",
+        extracted=doc,
+        checks=chk,
+        db_path=db_path,
+        raw_ocr_text="raw text",
+        model_name="fake-model",
+    )
+
+    rows = store.fetch_extractions(db_path=db_path, path="ocr")
+    assert len(rows) == 1
+    assert rows[0]["doc_id"] == "CLM-006"
+    assert rows[0]["needs_review"] is True
+    assert rows[0]["check_codes"] == ["line_items_total_mismatch"]
+    assert len(rows[0]["review_reasons"]) == 1
+
+
+def test_evaluate_offline_produces_side_by_side_table_and_mismatches(tmp_path: Path) -> None:
+    ocr_dir = tmp_path / "ocr"
+    scans_dir = tmp_path / "scans"
+    gt_dir = tmp_path / "ground_truth"
+    db_path = tmp_path / "intake.db"
+    for d in (ocr_dir, scans_dir, gt_dir):
+        d.mkdir()
+
+    gt_claim = _sample_claim_dict()
+    gt_claim["doc_id"] = "CLM-001"
+    gt_claim["anomalies"] = []
+    (gt_dir / "CLM-001.json").write_text(json.dumps(gt_claim), encoding="utf-8")
+    (ocr_dir / "CLM-001.txt").write_text("OCR text for CLM-001", encoding="utf-8")
+    Image.new("RGB", (40, 40), color=(240, 240, 240)).save(scans_dir / "CLM-001.png")
+
+    gt_remit = _sample_remittance_dict(member_id="SNF-9421-X")
+    gt_remit["doc_id"] = "REM-006"
+    gt_remit["anomalies"] = ["invalid_member_id_format"]
+    (gt_dir / "REM-006.json").write_text(json.dumps(gt_remit), encoding="utf-8")
+    (ocr_dir / "REM-006.txt").write_text("OCR text for REM-006", encoding="utf-8")
+    Image.new("RGB", (40, 40), color=(240, 240, 240)).save(scans_dir / "REM-006.png")
+
+    # Simulate 1 OCR typo ("Level |" instead of "Level I") while image path gets 100%
+    ocr_claim_with_typo = _sample_claim_dict()
+    ocr_claim_with_typo["line_items"][0]["description"] = "Subacute Skilled Nursing Level |"
+
+    fake_model = _fake_model_from_sequence(
+        [
+            # OCR path: CLM-001, REM-006
+            ("DocumentKind", {"document_type": "claim_summary"}),
+            ("ClaimSummary", ocr_claim_with_typo),
+            ("DocumentKind", {"document_type": "remittance_advice"}),
+            ("RemittanceAdvice", _sample_remittance_dict(member_id="SNF-9421-X")),
+            # Image path: CLM-001, REM-006
+            ("DocumentKind", {"document_type": "claim_summary"}),
+            ("ClaimSummary", _sample_claim_dict()),
+            ("DocumentKind", {"document_type": "remittance_advice"}),
+            ("RemittanceAdvice", _sample_remittance_dict(member_id="SNF-9421-X")),
+        ]
+    )
+
+    ocr_ev, img_ev, report = evaluate.run_evaluation(
+        model=fake_model,
+        model_name="fake-offline-model",
+        ocr_dir=ocr_dir,
+        scans_dir=scans_dir,
+        ground_truth_dir=gt_dir,
+        db_path=db_path,
+        run_date="2026-12-01",
+    )
+
+    assert ocr_ev.api_calls == 4
+    assert img_ev.api_calls == 4
+    assert len(ocr_ev.mismatches) == 1
+    assert ocr_ev.mismatches[0].field_name == "line_item.description"
+    assert len(img_ev.mismatches) == 0
+    assert ocr_ev.scores["check.needs_review"].correct == 2
+    assert img_ev.scores["check.anomaly_codes"].correct == 2
+
+    assert "OCR -> Gemini" in report
+    assert "Image -> Gemini" in report
+    assert "8 total" in report
+    assert "Failed API calls:** 0" in report
+    assert "single run with the model's default temperature" in report
+    assert "Subacute Skilled Nursing Level \\|" in report
+    assert "Subacute Skilled Nursing Level I" in report
+    assert len(store.fetch_extractions(db_path=db_path)) == 4
+
+
+class _FlakyStructuredChatModel(FakeStructuredChatModel):
+    """Fake chat model whose turns can either raise exceptions or return structured tool calls."""
+
+    scripted_events: list[Any]
+
+    def _generate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> Any:
+        event = self.scripted_events.pop(0)
+        if isinstance(event, Exception):
+            raise event
+        from langchain_core.outputs import ChatGeneration, ChatResult
+
+        return ChatResult(generations=[ChatGeneration(message=event)])
+
+
+def _tool_ai_msg(tool_name: str, payload: dict[str, Any], call_id: str) -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[{"name": tool_name, "args": payload, "id": call_id, "type": "tool_call"}],
+    )
+
+
+def test_rate_limit_retries_and_counts_failed_calls() -> None:
+    model = _FlakyStructuredChatModel(
+        messages=iter([]),
+        scripted_events=[
+            RuntimeError("429 RESOURCE_EXHAUSTED: rate limit exceeded"),
+            _tool_ai_msg("DocumentKind", {"document_type": "claim_summary"}, "c1"),
+            RuntimeError("429 Too Many Requests"),
+            _tool_ai_msg("ClaimSummary", _sample_claim_dict(), "c2"),
+        ],
+    )
+
+    rec = extract.extract_from_ocr_text(
+        doc_id="CLM-001",
+        ocr_text="sample text",
+        model=model,
+        max_retries=3,
+        retry_base_delay=0.0,
+    )
+    assert rec.error is None
+    assert isinstance(rec.extracted, schemas.ClaimSummary)
+    assert rec.api_calls == 4
+    assert rec.failed_api_calls == 2
+
+
+def test_persistent_api_error_is_recorded_never_dropped_and_never_counted_correct(
+    tmp_path: Path,
+) -> None:
+    ocr_dir = tmp_path / "ocr"
+    scans_dir = tmp_path / "scans"
+    gt_dir = tmp_path / "ground_truth"
+    db_path = tmp_path / "intake.db"
+    for d in (ocr_dir, scans_dir, gt_dir):
+        d.mkdir()
+
+    gt_claim = _sample_claim_dict()
+    gt_claim["doc_id"] = "CLM-001"
+    gt_claim["anomalies"] = []
+    (gt_dir / "CLM-001.json").write_text(json.dumps(gt_claim), encoding="utf-8")
+    (ocr_dir / "CLM-001.txt").write_text("OCR text for CLM-001", encoding="utf-8")
+    Image.new("RGB", (40, 40), color=(240, 240, 240)).save(scans_dir / "CLM-001.png")
+
+    gt_remit = _sample_remittance_dict()
+    gt_remit["doc_id"] = "REM-001"
+    gt_remit["anomalies"] = []
+    (gt_dir / "REM-001.json").write_text(json.dumps(gt_remit), encoding="utf-8")
+    (ocr_dir / "REM-001.txt").write_text("OCR text for REM-001", encoding="utf-8")
+    Image.new("RGB", (40, 40), color=(240, 240, 240)).save(scans_dir / "REM-001.png")
+
+    # CLM-001 OCR fails permanently (non-rate-limit error); REM-001 OCR and both image docs succeed
+    model = _FlakyStructuredChatModel(
+        messages=iter([]),
+        scripted_events=[
+            # OCR CLM-001 fails on classify
+            ValueError("500 internal backend error"),
+            # OCR REM-001 succeeds
+            _tool_ai_msg("DocumentKind", {"document_type": "remittance_advice"}, "c1"),
+            _tool_ai_msg("RemittanceAdvice", _sample_remittance_dict(), "c2"),
+            # Image CLM-001 succeeds
+            _tool_ai_msg("DocumentKind", {"document_type": "claim_summary"}, "c3"),
+            _tool_ai_msg("ClaimSummary", _sample_claim_dict(), "c4"),
+            # Image REM-001 succeeds
+            _tool_ai_msg("DocumentKind", {"document_type": "remittance_advice"}, "c5"),
+            _tool_ai_msg("RemittanceAdvice", _sample_remittance_dict(), "c6"),
+        ],
+    )
+
+    ocr_ev, img_ev, report = evaluate.run_evaluation(
+        model=model,
+        model_name="fake-flaky-model",
+        ocr_dir=ocr_dir,
+        scans_dir=scans_dir,
+        ground_truth_dir=gt_dir,
+        db_path=db_path,
+        run_date="2026-12-01",
+        max_retries=2,
+        retry_base_delay=0.0,
+    )
+
+    # CLM-001 was NOT dropped: denominator for document_type is still 2, correct is 1
+    assert ocr_ev.scores["document_type"].total == 2
+    assert ocr_ev.scores["document_type"].correct == 1
+    assert ocr_ev.scores["check.needs_review"].total == 2
+    assert ocr_ev.scores["check.needs_review"].correct == 1
+    assert ocr_ev.failed_api_calls == 1
+    assert "CLM-001" in ocr_ev.errored_docs
+    assert img_ev.failed_api_calls == 0
+    assert img_ev.scores["document_type"].correct == 2
+
+    # Report shows "error" in table and records the failed call count
+    assert "| `ocr` | `CLM-001` | `document_type` | `error` | `claim_summary` |" in report
+    assert "Failed API calls:** 1" in report
+    assert "## Extraction errors" in report
+
+
+@pytest.mark.live
+def test_live_gemini_extracts_claim_summary_both_paths() -> None:
+    """Opt-in live test (`pytest -m live`): extracts CLM-001 via OCR and image paths."""
+    model_name = extract.load_gemini_model_name()
+    model = extract.build_chat_model(model_name=model_name)
+
+    ocr_text = Path("data/ocr/CLM-001.txt").read_text(encoding="utf-8")
+    ocr_rec = extract.extract_from_ocr_text(doc_id="CLM-001", ocr_text=ocr_text, model=model)
+    assert isinstance(ocr_rec.extracted, schemas.ClaimSummary)
+    assert ocr_rec.api_calls == 2
+
+    img_rec = extract.extract_from_image(
+        doc_id="CLM-001",
+        image_path=Path("data/scans/CLM-001.png"),
+        model=model,
+    )
+    assert isinstance(img_rec.extracted, schemas.ClaimSummary)
+    assert img_rec.api_calls == 2

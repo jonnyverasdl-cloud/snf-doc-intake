@@ -1,0 +1,133 @@
+"""Deterministic post-extraction validation checks.
+
+Brief Rule 4: Derived is not invented. When a check fails, the document is marked
+``needs_review`` with human-readable reasons. This module never mutates or fixes
+any extracted value to make a check pass.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import date
+
+from schemas import ClaimSummary, ExtractedDocument
+
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MEMBER_ID_RE = re.compile(r"^SNF-\d{6}-[A-Z]{2}$")
+
+
+@dataclass(frozen=True)
+class CheckFailure:
+    code: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    needs_review: bool
+    failures: list[CheckFailure]
+
+    @property
+    def codes(self) -> list[str]:
+        return [f.code for f in self.failures]
+
+    @property
+    def reasons(self) -> list[str]:
+        return [f.reason for f in self.failures]
+
+
+def _parse_iso_date(raw_value: str) -> date | None:
+    if not ISO_DATE_RE.match(raw_value):
+        return None
+    try:
+        return date.fromisoformat(raw_value)
+    except ValueError:
+        return None
+
+
+def _to_cents(amount: float) -> int:
+    return round(amount * 100)
+
+
+def run_checks(doc: ExtractedDocument) -> CheckResult:
+    """Run deterministic billing checks on an extracted document without mutating it."""
+    failures: list[CheckFailure] = []
+
+    # 1. Line items add up to printed total
+    if not doc.line_items:
+        failures.append(
+            CheckFailure(
+                code="missing_line_items",
+                reason="No line items were extracted from the document.",
+            )
+        )
+    else:
+        line_sum_cents = sum(_to_cents(item.amount) for item in doc.line_items)
+        total_cents = _to_cents(doc.total)
+        if line_sum_cents != total_cents:
+            diff_cents = total_cents - line_sum_cents
+            failures.append(
+                CheckFailure(
+                    code="line_items_total_mismatch",
+                    reason=(
+                        f"Line items sum to ${line_sum_cents / 100:,.2f}, which does not match "
+                        f"printed total ${total_cents / 100:,.2f} "
+                        f"(difference ${diff_cents / 100:+,.2f})."
+                    ),
+                )
+            )
+
+    # 2. Service dates are real calendar dates and in chronological order
+    start_date = _parse_iso_date(doc.service_start_date)
+    end_date = _parse_iso_date(doc.service_end_date)
+
+    if start_date is None:
+        failures.append(
+            CheckFailure(
+                code="invalid_service_date",
+                reason=f"Service start date '{doc.service_start_date}' is not a valid YYYY-MM-DD calendar date.",
+            )
+        )
+    if end_date is None:
+        failures.append(
+            CheckFailure(
+                code="invalid_service_date",
+                reason=f"Service end date '{doc.service_end_date}' is not a valid YYYY-MM-DD calendar date.",
+            )
+        )
+    if start_date is not None and end_date is not None and start_date > end_date:
+        failures.append(
+            CheckFailure(
+                code="service_dates_out_of_order",
+                reason=(
+                    f"Service start date ({doc.service_start_date}) is after "
+                    f"service end date ({doc.service_end_date})."
+                ),
+            )
+        )
+
+    # Also verify document date (statement_date or payment_date) is a real calendar date
+    doc_date_label = "Statement date" if isinstance(doc, ClaimSummary) else "Payment date"
+    doc_date_value = doc.statement_date if isinstance(doc, ClaimSummary) else doc.payment_date
+    if _parse_iso_date(doc_date_value) is None:
+        failures.append(
+            CheckFailure(
+                code="invalid_document_date",
+                reason=f"{doc_date_label} '{doc_date_value}' is not a valid YYYY-MM-DD calendar date.",
+            )
+        )
+
+    # 3. Member ID matches generated SNF-XXXXXX-LL format
+    if not MEMBER_ID_RE.match(doc.member_id):
+        failures.append(
+            CheckFailure(
+                code="invalid_member_id_format",
+                reason=(
+                    f"Member ID '{doc.member_id}' does not match the expected "
+                    "format SNF-XXXXXX-LL (6 digits, 2 uppercase letters)."
+                ),
+            )
+        )
+
+    return CheckResult(needs_review=bool(failures), failures=failures)

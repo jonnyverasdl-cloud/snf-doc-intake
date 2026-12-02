@@ -79,7 +79,7 @@ Installed into `.venv` and inspected directly on 2026-12-01:
 - Requires Python 3.10+ (project targets 3.11+, verified on 3.12.10).
 - Legacy chains/agents moved to `langchain-classic` (not needed for this project).
 - Chat model `.invoke()` returns `AIMessage`.
-- Offline testing (Rule 3): `langchain_core.language_models.fake_chat_models` provides `GenericFakeChatModel` (verified to have `bind_tools` and `with_structured_output`) and `FakeListChatModel`.
+- Offline testing (Rule 3): `langchain_core.language_models.fake_chat_models` provides `GenericFakeChatModel` and `FakeListChatModel`. Note: `GenericFakeChatModel` inherits `BaseChatModel.bind_tools` without overriding it, so `with_structured_output()` raises `NotImplementedError` unless subclassed with `def bind_tools(self, tools, **kwargs): return self`.
 
 ## Current Gemini model names (verified 2026-12-01)
 
