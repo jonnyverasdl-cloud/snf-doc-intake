@@ -29,6 +29,19 @@ dev = [
     "pytest==9.2.0",
 ]
 
+[tool.setuptools]
+py-modules = [
+    "agent",
+    "chat",
+    "checks",
+    "evaluate",
+    "extract",
+    "make_docs",
+    "ocr",
+    "schemas",
+    "store",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
