@@ -29,7 +29,7 @@ python -m venv .venv
 **Prerequisites & optional commands:**
 - Before step 3: install Tesseract locally (`winget install tesseract-ocr.tesseract` on Windows, or `brew install tesseract` / `apt install tesseract-ocr`). If Tesseract cannot be installed locally, build the fallback image once: `docker build -f Dockerfile.tesseract -t snf-tesseract:local .` (`ocr.py` uses local Tesseract first and falls back to Docker automatically).
 - Before step 4: create a `.env` file (gitignored) with `GOOGLE_API_KEY=...` and `GEMINI_MODEL=gemini-3.5-flash-lite` (model names are never hard-coded; see [docs/VERIFIED.md](docs/VERIFIED.md)).
-- Offline test suite (no API key, no network): `.venv\Scripts\pytest -v` (`32 passed`; live tests are opt-in via `pytest -m live`).
+- Offline test suite (no API key, no network): `.venv\Scripts\pytest -v` (`38` offline tests; live tests are opt-in via `pytest -m live`).
 - Hard fax set & cross-path check:
   - `.venv\Scripts\python make_docs.py --hard` and `.venv\Scripts\python ocr.py --scans-dir data/scans_hard --output-dir data/ocr_hard`
   - `.venv\Scripts\python store.py --cross-path --db-path data/intake.db` (compares stored OCR vs. image records with zero new API calls)
@@ -55,6 +55,8 @@ The headline column is **Wrong values passed with no flag** — extracted field 
 | Hard fax v2 + cross-path check (`store.py --cross-path`) | OCR -> Gemini | 0/342 (0.0%) | 12/12 (all 12 gated) | **0** |
 | Hard fax v2 + cross-path check (`store.py --cross-path`) | Image -> Gemini | 337/342 (98.5%) | 5/12 (0 comparable) | **3** |
 
+The four runs above were produced at commit `ddfaf69`. The line-item validity checks added afterwards (revenue code format, positive units, finite non-negative amounts) were re-applied offline to all 35 stored extractions and produced identical check codes, so the tables are unchanged.
+
 ## What we learned
 
 1. **"Do not invent" in the prompt did not stop hallucination; architecture did.**
@@ -70,6 +72,9 @@ The headline column is **Wrong values passed with no flag** — extracted field 
    - **What it caught:** Comparing stored OCR vs. image records field by field (never picking a winner, never altering values) cut baseline silent wrong values from **8 to 0**, catching substantive errors that single-path checks missed: `CLM-005` `units on line 1` (`OCR: 16` vs `image: 11`) and `REM-003` `eft_trace_number` (`OCR: —EFT-840411` vs `image: EFT-840411`).
    - **What it cost:** All **12/12** baseline documents ended up sent to review (1 gated + 11 cross-path disagreements). Four otherwise-clean documents (`CLM-001`, `CLM-003`, `REM-001`, `REM-004`) were flagged solely because Tesseract read `"Subacute Skilled Nursing Level I"` as `"Level |"` and the OCR path dropped the `"I"`.
    - **Where it cannot help:** On the hard fax set, the OCR gate stopped all 12/12 OCR records, leaving no second reading to compare. As a result, **3 wrong values on the image path still passed with no flag**: `CLM-002` units on line 3 (`6` vs `5`, hidden under a rubber stamp), `REM-003` units on line 4 (`8` vs `1`), and `REM-004` `remittance_number` (`REM-004` vs `ERA-2026-5004`).
+
+5. **The store was ready to invent a value even though the model was not.**
+   A code review after M4 found that `store.py` wrote `0.0` into the `total` column whenever the extracted total was `null`, because the column was declared `NOT NULL`. That contradicts the project's own rule that a missing value is never replaced. It was a latent defect: in the saved runs no readable document had a `null` total, and the 13 gated rows that carried `0.0` are never exposed by the agent tools. The column is now nullable, existing databases are migrated on `init_db`, and a test covers it. The lesson is that "do not invent" has to be enforced at every layer that touches the data, including the storage code, not only in the prompt and the schema.
 
 ## The CLI agent (`agent.py` & `chat.py`)
 
@@ -105,6 +110,8 @@ By default, `chat.py` reads the **OCR path (`--path ocr`)** slice of `data/intak
 - **In-sample OCR gate:** The readability gate anchors were chosen after seeing how OCR failed on these same 12 documents, and the `total` anchor still caused a false-positive stop on baseline `REM-006` (`Tora PAID AMOUNT`).
 - **No OCR preprocessing:** Tesseract was run directly on skewed, noisy scans (`--psm 4`) with no deskewing, denoising, binarization, or DPI upscaling.
 - **Cheapest model tested:** All live runs used `gemini-3.5-flash-lite` after `gemini-3.8-flash` returned `503 UNAVAILABLE` / `504 DEADLINE_EXCEEDED` during baseline testing.
+- **Search does not scale:** `search_documents` loads every row for the selected path and filters in Python. That is fine for 24 rows and would need an index or full-text search for a real corpus.
+- **Retry detection is heuristic:** transient errors are recognized partly by matching words such as `timeout` or `503` in the error text, so a non-transient error containing them would also be retried, up to the retry cap.
 
 ## What a real system would need
 

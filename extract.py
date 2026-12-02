@@ -114,14 +114,34 @@ class _InvocationFailure(Exception):
         self.failed_api_calls = failed_api_calls
 
 
-def _is_rate_limit_error(exc: Exception) -> bool:
+def _is_retryable_api_error(exc: Exception) -> bool:
+    """Return True for transient rate-limit, availability, or timeout errors."""
+    if isinstance(exc, TimeoutError):
+        return True
     status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
-    if status == 429:
+    if status in (429, 503, 504):
         return True
     haystack = f"{type(exc).__name__} {exc}".lower()
     return any(
         token in haystack
-        for token in ("429", "resource_exhausted", "resource exhausted", "rate limit", "too many requests", "quota")
+        for token in (
+            "429",
+            "resource_exhausted",
+            "resource exhausted",
+            "rate limit",
+            "too many requests",
+            "quota",
+            "503",
+            "service unavailable",
+            "unavailable",
+            "overloaded",
+            "504",
+            "deadline_exceeded",
+            "deadline exceeded",
+            "gateway timeout",
+            "timed out",
+            "timeout",
+        )
     )
 
 
@@ -132,7 +152,7 @@ def _invoke_with_retry(
     max_retries: int = DEFAULT_MAX_RETRIES,
     retry_base_delay: float = DEFAULT_RETRY_BASE_DELAY_SECONDS,
 ) -> tuple[Any, int, int]:
-    """Invoke a runnable, retrying rate-limit errors with exponential backoff."""
+    """Invoke a runnable, retrying transient API errors (429/503/504/timeout) with backoff."""
     api_calls = 0
     failed_api_calls = 0
     for attempt in range(max_retries + 1):
@@ -142,7 +162,7 @@ def _invoke_with_retry(
             return result, api_calls, failed_api_calls
         except Exception as exc:
             failed_api_calls += 1
-            if _is_rate_limit_error(exc) and attempt < max_retries:
+            if _is_retryable_api_error(exc) and attempt < max_retries:
                 delay = retry_base_delay * (2**attempt)
                 if delay > 0:
                     time.sleep(delay)
@@ -355,17 +375,28 @@ def extract_from_ocr_text(
     )
 
 
-def _build_image_message(prompt_text: str, image_path: Path) -> HumanMessage:
-    """Construct a LangChain v1 standard multimodal HumanMessage for a PNG image."""
+def _encode_image_block(image_path: Path) -> dict[str, str]:
+    """Read a PNG file once and build a LangChain v1 standard image content block."""
     image_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    return {
+        "type": "image",
+        "base64": image_b64,
+        "mime_type": "image/png",
+    }
+
+
+def _build_image_message(
+    prompt_text: str,
+    image_path: Path,
+    *,
+    image_block: dict[str, str] | None = None,
+) -> HumanMessage:
+    """Construct a LangChain v1 standard multimodal HumanMessage for a PNG image."""
+    block = image_block if image_block is not None else _encode_image_block(image_path)
     return HumanMessage(
         content=[
             {"type": "text", "text": prompt_text},
-            {
-                "type": "image",
-                "base64": image_b64,
-                "mime_type": "image/png",
-            },
+            block,
         ]
     )
 
@@ -379,13 +410,16 @@ def extract_from_image(
     retry_base_delay: float = DEFAULT_RETRY_BASE_DELAY_SECONDS,
 ) -> ExtractionRecord:
     """Path 2: extract structured billing data directly from a scanned PNG image (no Tesseract)."""
+    image_block = _encode_image_block(image_path)
     classify_msg = _build_image_message(
         "Classify this scanned skilled nursing facility billing document image.",
         image_path,
+        image_block=image_block,
     )
     extract_msg = _build_image_message(
         "Extract all structured billing fields directly from this scanned document image.",
         image_path,
+        image_block=image_block,
     )
     try:
         extracted, api_calls, failed_api_calls = _classify_and_extract(

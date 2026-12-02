@@ -65,6 +65,52 @@ def _is_gated_row(row: sqlite3.Row) -> bool:
     return row["document_type"] == "unreadable" or "scan_not_readable" in check_codes
 
 
+def _extract_json_values(obj: Any) -> list[str]:
+    """Recursively collect scalar values (never dict keys) from extracted JSON."""
+    values: list[str] = []
+    if obj is None:
+        return values
+    if isinstance(obj, dict):
+        for val in obj.values():
+            values.extend(_extract_json_values(val))
+    elif isinstance(obj, list):
+        for item in obj:
+            values.extend(_extract_json_values(item))
+    else:
+        text = str(obj).strip()
+        if text:
+            values.append(text.lower())
+    return values
+
+
+def _row_search_haystacks(row: sqlite3.Row) -> list[str]:
+    """Collect lowercase searchable field values for a row, never touching raw OCR text."""
+    haystacks: list[str] = []
+    for col in ("doc_id", "document_type"):
+        val = row[col]
+        if val:
+            haystacks.append(str(val).lower())
+
+    if _is_gated_row(row):
+        return haystacks
+
+    for col in (
+        "facility",
+        "patient_name",
+        "member_id",
+        "payer",
+        "service_start_date",
+        "service_end_date",
+    ):
+        val = row[col]
+        if val:
+            haystacks.append(str(val).lower())
+
+    extracted = json.loads(row["extracted_json"])
+    haystacks.extend(_extract_json_values(extracted))
+    return haystacks
+
+
 def _format_summary_row(row: sqlite3.Row) -> dict[str, Any]:
     review_reasons = json.loads(row["review_reasons_json"])
     if _is_gated_row(row):
@@ -75,6 +121,12 @@ def _format_summary_row(row: sqlite3.Row) -> dict[str, Any]:
             "needs_review": True,
             "review_reasons": review_reasons,
         }
+    extracted = json.loads(row["extracted_json"])
+    summary_total = (
+        None
+        if isinstance(extracted, dict) and "total" in extracted and extracted["total"] is None
+        else row["total"]
+    )
     return {
         "doc_id": row["doc_id"],
         "path": row["path"],
@@ -85,7 +137,7 @@ def _format_summary_row(row: sqlite3.Row) -> dict[str, Any]:
         "payer": row["payer"],
         "service_start_date": row["service_start_date"],
         "service_end_date": row["service_end_date"],
-        "total": row["total"],
+        "total": summary_total,
         "needs_review": bool(row["needs_review"]),
         "review_reasons": review_reasons,
     }
@@ -137,38 +189,30 @@ def make_store_tools(
         if not cleaned:
             return json.dumps({"matches": [], "message": "Empty search query."})
 
-        path_clause = "AND path = ?" if effective_path is not None else ""
-        search_columns = (
-            "LOWER(doc_id) LIKE ? OR LOWER(document_type) LIKE ? OR LOWER(facility) LIKE ? "
-            "OR LOWER(patient_name) LIKE ? OR LOWER(member_id) LIKE ? OR LOWER(payer) LIKE ? "
-            "OR LOWER(service_start_date) LIKE ? OR LOWER(service_end_date) LIKE ? "
-            "OR (document_type != 'unreadable' AND LOWER(extracted_json) LIKE ?)"
-        )
-
         with _connect_readonly(db_path) as conn:
-            like_phrase = f"%{cleaned.lower()}%"
-            params: list[Any] = [like_phrase] * 9
             if effective_path is not None:
-                params.append(effective_path)
-            rows = conn.execute(
-                f"SELECT * FROM extractions WHERE ({search_columns}) {path_clause} ORDER BY doc_id, path",
-                params,
-            ).fetchall()
+                all_rows = conn.execute(
+                    "SELECT * FROM extractions WHERE path = ? ORDER BY doc_id, path",
+                    (effective_path,),
+                ).fetchall()
+            else:
+                all_rows = conn.execute(
+                    "SELECT * FROM extractions ORDER BY doc_id, path"
+                ).fetchall()
 
-            # Fallback: if multi-word phrase had no match, match rows containing all tokens
-            if not rows:
-                tokens = [tok for tok in cleaned.lower().split() if len(tok) >= 2]
-                if len(tokens) > 1:
-                    token_clauses = " AND ".join(f"({search_columns})" for _ in tokens)
-                    token_params: list[Any] = []
-                    for tok in tokens:
-                        token_params.extend([f"%{tok}%"] * 9)
-                    if effective_path is not None:
-                        token_params.append(effective_path)
-                    rows = conn.execute(
-                        f"SELECT * FROM extractions WHERE {token_clauses} {path_clause} ORDER BY doc_id, path",
-                        token_params,
-                    ).fetchall()
+        phrase = cleaned.lower()
+        indexed_rows = [(r, _row_search_haystacks(r)) for r in all_rows]
+        rows = [r for r, haystacks in indexed_rows if any(phrase in text for text in haystacks)]
+
+        # Fallback: if multi-word phrase had no match, match rows containing all tokens
+        if not rows:
+            tokens = [tok for tok in phrase.split() if len(tok) >= 2]
+            if len(tokens) > 1:
+                rows = [
+                    r
+                    for r, haystacks in indexed_rows
+                    if all(any(tok in text for text in haystacks) for tok in tokens)
+                ]
 
         matches = [_format_summary_row(r) for r in rows]
         if not matches:

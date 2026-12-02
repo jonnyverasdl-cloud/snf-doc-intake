@@ -43,6 +43,7 @@ py-modules = [
 ]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 markers = [
     "live: tests that call the live Gemini API (opt-in via pytest -m live)",

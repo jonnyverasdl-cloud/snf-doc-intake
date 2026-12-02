@@ -462,6 +462,95 @@ def test_cross_path_skips_gated_document_and_keeps_scan_not_readable(tmp_path: P
     assert rows["image"]["review_reasons"] == []
 
 
+def test_search_documents_ignores_json_keys_escapes_wildcards_and_preserves_null_total(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "intake.db"
+    _seed_test_db(db_path)
+
+    partial_claim = schemas.ClaimSummary(
+        claim_number="CLM-2026-1009",
+        statement_date="2026-06-01",
+        facility="Oak Hollow Health & Rehab",
+        patient_name="Norman Whitaker",
+        member_id="SNF-222333-AB",
+        payer="Heartland Senior Care Insurance",
+        service_start_date="2026-05-20",
+        service_end_date="2026-05-25",
+        line_items=[
+            schemas.LineItem(
+                revenue_code="0191",
+                description="Subacute Skilled Nursing Level I",
+                units=5,
+                amount=2000.00,
+            )
+        ],
+        total=None,
+    )
+    store.save_extraction(
+        doc_id="CLM-009",
+        path="ocr",
+        extracted=partial_claim,
+        checks=checks.run_checks(partial_claim),
+        db_path=db_path,
+    )
+
+    tools = {t.name: t for t in agent.make_store_tools(db_path=db_path, path="ocr")}
+
+    # JSON keys and SQL LIKE wildcards must not match documents
+    # ("CLM_001" would match "CLM-001" under unescaped SQL LIKE, but must not match literally)
+    for non_matching in ("revenue_code", "line_items", "units", "%", "CLM_001"):
+        res = json.loads(tools["search_documents"].invoke({"query": non_matching}))
+        assert res["matches"] == [], f"Unexpected match for query {non_matching!r}"
+
+    # Multi-word search across distinct fields and line-item values still match
+    cross_field = json.loads(tools["search_documents"].invoke({"query": "Birchwood Davenport"}))
+    assert [m["doc_id"] for m in cross_field["matches"]] == ["CLM-001"]
+
+    by_rev = json.loads(tools["search_documents"].invoke({"query": "0440"}))
+    assert [m["doc_id"] for m in by_rev["matches"]] == ["CLM-001"]
+
+    # Partial extraction with total=None reports null (not 0.0) in summary output
+    partial_res = json.loads(tools["search_documents"].invoke({"query": "Norman Whitaker"}))
+    assert len(partial_res["matches"]) == 1
+    assert partial_res["matches"][0]["doc_id"] == "CLM-009"
+    assert partial_res["matches"][0]["total"] is None
+
+
+def test_chat_loop_handles_ask_agent_errors_without_crashing(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import chat
+
+    inputs = iter(["First question", "Second question", "exit"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
+    monkeypatch.setattr(chat, "load_gemini_model_name", lambda: "fake-model")
+    monkeypatch.setattr(chat, "build_chat_model", lambda model_name=None: object())
+    monkeypatch.setattr(chat, "build_agent", lambda **kwargs: object())
+
+    calls: list[str] = []
+
+    def fake_ask_agent(_agent: Any, question: str, *, thread_id: str = "default") -> agent.AgentTurn:
+        calls.append(question)
+        if len(calls) == 1:
+            raise RuntimeError("503 UNAVAILABLE")
+        return agent.AgentTurn(
+            question=question,
+            answer="Recovered cleanly on CLM-001.",
+            tool_calls=[{"name": "get_document", "args": {"doc_id": "CLM-001"}}],
+        )
+
+    monkeypatch.setattr(chat, "ask_agent", fake_ask_agent)
+    chat.run_chat_loop(show_tools=True)
+
+    captured = capsys.readouterr().out
+    assert calls == ["First question", "Second question"]
+    assert "[error] RuntimeError: 503 UNAVAILABLE" in captured
+    assert "Recovered cleanly on CLM-001." in captured
+    assert "Goodbye." in captured
+
+
 @pytest.mark.live
 def test_live_agent_lists_needs_review_and_handles_gated_doc() -> None:
     """Opt-in live test (`pytest -m live`): runs create_agent over data/intake.db."""

@@ -159,8 +159,9 @@ def _extract_reference_fields(record: ExtractionRecord) -> tuple[str | None, str
     doc = record.extracted
     if isinstance(doc, ClaimSummary):
         return doc.claim_number, doc.statement_date, None
-    assert isinstance(doc, RemittanceAdvice)
-    return doc.remittance_number, doc.payment_date, doc.eft_trace_number
+    if isinstance(doc, RemittanceAdvice):
+        return doc.remittance_number, doc.payment_date, doc.eft_trace_number
+    raise TypeError(f"Unsupported extracted document type: {type(doc).__name__}")
 
 
 def _gt_reference_fields(gt: dict[str, Any]) -> tuple[str, str, str | None]:

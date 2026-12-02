@@ -64,13 +64,23 @@ def test_ground_truth_invariants_and_deliberate_anomalies() -> None:
     assert not MEMBER_ID_RE.match(by_id["REM-006"].member_id)
 
 
-def test_generate_all_documents_writes_pdfs_scans_and_json(tmp_path: Path) -> None:
-    specs = make_docs.generate_all_documents(output_dir=tmp_path, seed=make_docs.DEFAULT_SEED)
+@pytest.fixture(scope="module")
+def generated_corpus(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[make_docs.DocumentSpec]]:
+    """Generate the 12 baseline PDFs, scans, and ground-truth JSON files once per test module."""
+    out_dir = tmp_path_factory.mktemp("snf_corpus")
+    specs = make_docs.generate_all_documents(output_dir=out_dir, seed=make_docs.DEFAULT_SEED)
+    return out_dir, specs
+
+
+def test_generate_all_documents_writes_pdfs_scans_and_json(
+    generated_corpus: tuple[Path, list[make_docs.DocumentSpec]],
+) -> None:
+    out_dir, specs = generated_corpus
     assert len(specs) == 12
 
-    pdfs = sorted((tmp_path / "pdfs").glob("*.pdf"))
-    scans = sorted((tmp_path / "scans").glob("*.png"))
-    gts = sorted((tmp_path / "ground_truth").glob("*.json"))
+    pdfs = sorted((out_dir / "pdfs").glob("*.pdf"))
+    scans = sorted((out_dir / "scans").glob("*.png"))
+    gts = sorted((out_dir / "ground_truth").glob("*.json"))
 
     assert len(pdfs) == 12
     assert len(scans) == 12
@@ -117,12 +127,14 @@ def test_render_scanned_png_applies_nonzero_rotation_and_degradation(tmp_path: P
     assert png_path.is_file()
 
 
-def test_generate_hard_scans_writes_12_low_dpi_fax_scans(tmp_path: Path) -> None:
-    make_docs.generate_all_documents(output_dir=tmp_path, seed=make_docs.DEFAULT_SEED)
-    meta = make_docs.generate_hard_scans(output_dir=tmp_path, seed=make_docs.DEFAULT_SEED)
+def test_generate_hard_scans_writes_12_low_dpi_fax_scans(
+    generated_corpus: tuple[Path, list[make_docs.DocumentSpec]],
+) -> None:
+    out_dir, _ = generated_corpus
+    meta = make_docs.generate_hard_scans(output_dir=out_dir, seed=make_docs.DEFAULT_SEED)
 
     assert len(meta) == 12
-    hard_pngs = sorted((tmp_path / "scans_hard").glob("*.png"))
+    hard_pngs = sorted((out_dir / "scans_hard").glob("*.png"))
     assert len(hard_pngs) == 12
 
     mark_kinds = {m["mark_kind"] for m in meta}

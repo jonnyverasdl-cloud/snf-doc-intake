@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS extractions (
     payer TEXT NOT NULL,
     service_start_date TEXT NOT NULL,
     service_end_date TEXT NOT NULL,
-    total REAL NOT NULL,
+    total REAL,
     extracted_json TEXT NOT NULL,
     needs_review INTEGER NOT NULL,
     review_reasons_json TEXT NOT NULL,
@@ -38,11 +38,63 @@ CREATE TABLE IF NOT EXISTS extractions (
 """
 
 
+def _migrate_nullable_total(conn: sqlite3.Connection) -> None:
+    """Migrate legacy ``extractions`` tables where ``total`` had a ``NOT NULL`` constraint."""
+    columns = conn.execute("PRAGMA table_info(extractions)").fetchall()
+    total_col = next((col for col in columns if col[1] == "total"), None)
+    if total_col is None or total_col[3] == 0:
+        return
+
+    conn.row_factory = sqlite3.Row
+    existing_rows = conn.execute("SELECT * FROM extractions").fetchall()
+    conn.execute("DROP TABLE IF EXISTS extractions__migrating")
+    conn.execute(_SCHEMA_SQL.replace("CREATE TABLE IF NOT EXISTS extractions", "CREATE TABLE extractions__migrating", 1))
+    for row in existing_rows:
+        extracted = json.loads(row["extracted_json"])
+        migrated_total = (
+            row["total"]
+            if isinstance(extracted, dict) and extracted and extracted.get("total") is not None
+            else None
+        )
+        conn.execute(
+            """
+            INSERT INTO extractions__migrating (
+                doc_id, path, document_type, facility, patient_name, member_id, payer,
+                service_start_date, service_end_date, total, extracted_json,
+                needs_review, review_reasons_json, check_codes_json,
+                raw_ocr_text, model_name, extracted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                row["doc_id"],
+                row["path"],
+                row["document_type"],
+                row["facility"],
+                row["patient_name"],
+                row["member_id"],
+                row["payer"],
+                row["service_start_date"],
+                row["service_end_date"],
+                migrated_total,
+                row["extracted_json"],
+                row["needs_review"],
+                row["review_reasons_json"],
+                row["check_codes_json"],
+                row["raw_ocr_text"],
+                row["model_name"],
+                row["extracted_at"],
+            ),
+        )
+    conn.execute("DROP TABLE extractions")
+    conn.execute("ALTER TABLE extractions__migrating RENAME TO extractions")
+
+
 def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
     """Create the SQLite database and ``extractions`` table if needed."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(db_path) as conn:
         conn.execute(_SCHEMA_SQL)
+        _migrate_nullable_total(conn)
         conn.commit()
 
 
@@ -97,7 +149,7 @@ def save_extraction(
                 (extracted.payer or "") if extracted is not None else "",
                 (extracted.service_start_date or "") if extracted is not None else "",
                 (extracted.service_end_date or "") if extracted is not None else "",
-                extracted.total if (extracted is not None and extracted.total is not None) else 0.0,
+                extracted.total if extracted is not None else None,
                 extracted.model_dump_json() if extracted is not None else "{}",
                 1 if checks.needs_review else 0,
                 json.dumps(checks.reasons),

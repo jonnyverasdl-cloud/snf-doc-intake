@@ -582,6 +582,164 @@ def test_ocr_readability_gate_blocks_unreadable_text_without_calling_model(tmp_p
     assert rows[0]["review_reasons"] == ["scan not readable"]
 
 
+def test_checks_flag_invalid_revenue_code_units_and_negative_amounts() -> None:
+    bad_claim = schemas.ClaimSummary.model_validate(
+        _sample_claim_dict(
+            line_items=[
+                {
+                    "revenue_code": "191",  # missing leading zero
+                    "description": "Subacute Skilled Nursing Level I",
+                    "units": 0,
+                    "amount": -100.00,
+                }
+            ],
+            total=-100.00,
+        )
+    )
+    res = checks.run_checks(bad_claim)
+    assert res.needs_review is True
+    assert "invalid_revenue_code_format" in res.codes
+    assert "invalid_line_item_units" in res.codes
+    assert "invalid_line_item_amount" in res.codes
+    assert "invalid_total_amount" in res.codes
+    # Rule 4: values must never be mutated
+    assert bad_claim.line_items[0].revenue_code == "191"
+    assert bad_claim.line_items[0].units == 0
+    assert bad_claim.line_items[0].amount == -100.00
+    assert bad_claim.total == -100.00
+
+
+def test_transient_503_504_and_timeout_errors_are_retried() -> None:
+    model = _FlakyStructuredChatModel(
+        messages=iter([]),
+        scripted_events=[
+            RuntimeError("503 UNAVAILABLE: model overloaded"),
+            TimeoutError("request timed out"),
+            _tool_ai_msg("DocumentKind", {"document_type": "claim_summary"}, "c1"),
+            RuntimeError("504 DEADLINE_EXCEEDED"),
+            _tool_ai_msg("ClaimSummary", _sample_claim_dict(), "c2"),
+        ],
+    )
+    rec = extract.extract_from_ocr_text(
+        doc_id="CLM-001",
+        ocr_text=_READABLE_CLAIM_OCR,
+        model=model,
+        max_retries=3,
+        retry_base_delay=0.0,
+    )
+    assert rec.error is None
+    assert isinstance(rec.extracted, schemas.ClaimSummary)
+    assert rec.api_calls == 5
+    assert rec.failed_api_calls == 3
+
+
+def test_extract_from_image_reads_png_only_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    png_path = tmp_path / "CLM-001.png"
+    Image.new("RGB", (32, 32), color=(230, 230, 230)).save(png_path)
+
+    encode_calls = 0
+    real_encode = extract._encode_image_block
+
+    def counting_encode(path: Path) -> dict[str, str]:
+        nonlocal encode_calls
+        encode_calls += 1
+        return real_encode(path)
+
+    monkeypatch.setattr(extract, "_encode_image_block", counting_encode)
+
+    fake_img_model = _fake_model_from_sequence(
+        [
+            ("DocumentKind", {"document_type": "claim_summary"}),
+            ("ClaimSummary", _sample_claim_dict()),
+        ]
+    )
+    rec = extract.extract_from_image(doc_id="CLM-001", image_path=png_path, model=fake_img_model)
+    assert rec.error is None
+    assert isinstance(rec.extracted, schemas.ClaimSummary)
+    assert encode_calls == 1
+
+
+def test_sqlite_store_preserves_null_total_and_migrates_legacy_not_null_table(tmp_path: Path) -> None:
+    import sqlite3
+
+    # 1. Fresh DB stores None (not 0.0) when total is missing
+    db_path = tmp_path / "fresh.db"
+    partial_claim = schemas.ClaimSummary.model_validate(_sample_claim_dict(total=None))
+    store.save_extraction(
+        doc_id="CLM-009",
+        path="ocr",
+        extracted=partial_claim,
+        checks=checks.run_checks(partial_claim),
+        db_path=db_path,
+    )
+    rows = store.fetch_extractions(db_path=db_path, path="ocr")
+    assert len(rows) == 1
+    assert rows[0]["total"] is None
+    assert rows[0]["extracted"]["total"] is None
+
+    # 2. Legacy DB with `total REAL NOT NULL` migrates cleanly without losing valid totals
+    legacy_db = tmp_path / "legacy.db"
+    with sqlite3.connect(legacy_db) as conn:
+        conn.execute(
+            """
+            CREATE TABLE extractions (
+                doc_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                document_type TEXT NOT NULL,
+                facility TEXT NOT NULL,
+                patient_name TEXT NOT NULL,
+                member_id TEXT NOT NULL,
+                payer TEXT NOT NULL,
+                service_start_date TEXT NOT NULL,
+                service_end_date TEXT NOT NULL,
+                total REAL NOT NULL,
+                extracted_json TEXT NOT NULL,
+                needs_review INTEGER NOT NULL,
+                review_reasons_json TEXT NOT NULL,
+                check_codes_json TEXT NOT NULL,
+                raw_ocr_text TEXT,
+                model_name TEXT,
+                extracted_at TEXT NOT NULL,
+                PRIMARY KEY (doc_id, path)
+            )
+            """
+        )
+        valid_claim = schemas.ClaimSummary.model_validate(_sample_claim_dict())
+        conn.execute(
+            """
+            INSERT INTO extractions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "CLM-001", "ocr", "claim_summary", valid_claim.facility, valid_claim.patient_name,
+                valid_claim.member_id, valid_claim.payer, valid_claim.service_start_date,
+                valid_claim.service_end_date, 4350.50, valid_claim.model_dump_json(),
+                0, "[]", "[]", "ocr", "m", "2026-12-01T00:00:00Z",
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO extractions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "REM-006", "ocr", "unreadable", "", "", "", "", "", "", 0.0, "{}",
+                1, '["scan not readable"]', '["scan_not_readable"]', "raw", "m", "2026-12-01T00:00:00Z",
+            ),
+        )
+        conn.commit()
+
+    store.save_extraction(
+        doc_id="CLM-009",
+        path="ocr",
+        extracted=partial_claim,
+        checks=checks.run_checks(partial_claim),
+        db_path=legacy_db,
+    )
+    migrated = {r["doc_id"]: r for r in store.fetch_extractions(db_path=legacy_db, path="ocr")}
+    assert migrated["CLM-001"]["total"] == 4350.50
+    assert migrated["REM-006"]["total"] is None
+    assert migrated["CLM-009"]["total"] is None
+
+
 @pytest.mark.live
 def test_live_gemini_extracts_claim_summary_both_paths() -> None:
     """Opt-in live test (`pytest -m live`): extracts CLM-001 via OCR and image paths."""

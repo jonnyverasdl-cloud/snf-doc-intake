@@ -54,7 +54,12 @@ def run_chat_loop(
             print("Goodbye.")
             break
 
-        turn = ask_agent(agent, user_input, thread_id=thread_id)
+        try:
+            turn = ask_agent(agent, user_input, thread_id=thread_id)
+        except Exception as exc:
+            print(f"[error] {type(exc).__name__}: {exc}")
+            print("Session history preserved; you can retry or ask another question.")
+            continue
         if show_tools:
             print(f"[tools: {format_tool_calls(turn.tool_calls)}]")
         print(f"Agent> {turn.answer}")

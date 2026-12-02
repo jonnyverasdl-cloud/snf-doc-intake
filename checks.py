@@ -7,6 +7,7 @@ any extracted value to make a check pass.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -16,6 +17,7 @@ from schemas import ClaimSummary, ExtractedDocument
 
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MEMBER_ID_RE = re.compile(r"^SNF-\d{6}-[A-Z]{2}$")
+REVENUE_CODE_RE = re.compile(r"^\d{4}$")
 
 _CLAIM_REQUIRED_FIELDS = (
     "claim_number",
@@ -121,7 +123,11 @@ def run_checks(doc: ExtractedDocument) -> CheckResult:
                 reason="No line items were extracted from the document.",
             )
         )
-    elif doc.total is not None and all(item.amount is not None for item in doc.line_items):
+    elif (
+        doc.total is not None
+        and math.isfinite(doc.total)
+        and all(item.amount is not None and math.isfinite(item.amount) for item in doc.line_items)
+    ):
         line_sum_cents = sum(_to_cents(item.amount) for item in doc.line_items if item.amount is not None)
         total_cents = _to_cents(doc.total)
         if line_sum_cents != total_cents:
@@ -190,6 +196,42 @@ def run_checks(doc: ExtractedDocument) -> CheckResult:
                     f"Member ID '{doc.member_id}' does not match the expected "
                     "format SNF-XXXXXX-LL (6 digits, 2 uppercase letters)."
                 ),
+            )
+        )
+
+    # 4. Line-item field validity (4-digit revenue code, positive units, non-negative amounts)
+    for idx, item in enumerate(doc.line_items):
+        line_num = idx + 1
+        if not _is_missing(item.revenue_code) and not REVENUE_CODE_RE.match(item.revenue_code.strip()):
+            failures.append(
+                CheckFailure(
+                    code="invalid_revenue_code_format",
+                    reason=(
+                        f"Line item {line_num} revenue code '{item.revenue_code}' "
+                        "does not match the expected 4-digit format."
+                    ),
+                )
+            )
+        if item.units is not None and item.units <= 0:
+            failures.append(
+                CheckFailure(
+                    code="invalid_line_item_units",
+                    reason=f"Line item {line_num} units ({item.units}) must be a positive integer.",
+                )
+            )
+        if item.amount is not None and (not math.isfinite(item.amount) or item.amount < 0):
+            failures.append(
+                CheckFailure(
+                    code="invalid_line_item_amount",
+                    reason=f"Line item {line_num} amount ({item.amount}) must be a non-negative finite number.",
+                )
+            )
+
+    if doc.total is not None and (not math.isfinite(doc.total) or doc.total < 0):
+        failures.append(
+            CheckFailure(
+                code="invalid_total_amount",
+                reason=f"Printed total ({doc.total}) must be a non-negative finite number.",
             )
         )
 
