@@ -37,7 +37,10 @@ AGENT_SYSTEM_PROMPT = (
     "report ONLY that the document is not readable and marked needs_review ('scan not readable'). "
     "Never summarize, reconstruct, or guess its contents.\n"
     "5. When discussing a needs_review document, report its needs_review status and review reasons verbatim. "
-    "Never recalculate or alter any stored value to make a check pass."
+    "Never recalculate or alter any stored value to make a check pass.\n"
+    "6. If latest_review is present on a document, never merge it into the extracted fields. "
+    "Explicitly state which values come from the raw extraction and which come from the human review "
+    "(decision, reviewer, timestamp, note, and corrected fields)."
 )
 
 
@@ -143,7 +146,35 @@ def _format_summary_row(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _format_detail_row(row: sqlite3.Row) -> dict[str, Any]:
+def _fetch_latest_review_readonly(
+    conn: sqlite3.Connection, doc_id: str
+) -> dict[str, Any] | None:
+    """Read the latest human review row for ``doc_id`` over an existing read-only connection."""
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reviews'"
+    ).fetchone()
+    if not has_table:
+        return None
+    row = conn.execute(
+        "SELECT decision, corrected_json, note, reviewer, reviewed_at "
+        "FROM reviews WHERE UPPER(doc_id) = UPPER(?) ORDER BY id DESC LIMIT 1",
+        (doc_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "decision": row["decision"],
+        "corrected_fields": json.loads(row["corrected_json"]) if row["corrected_json"] else None,
+        "note": row["note"],
+        "reviewer": row["reviewer"],
+        "reviewed_at": row["reviewed_at"],
+    }
+
+
+def _format_detail_row(
+    row: sqlite3.Row,
+    latest_review: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     review_reasons = json.loads(row["review_reasons_json"])
     check_codes = json.loads(row["check_codes_json"])
     if _is_gated_row(row):
@@ -158,6 +189,7 @@ def _format_detail_row(row: sqlite3.Row) -> dict[str, Any]:
                 "Scan not readable: stopped by the OCR readability gate. "
                 "No fields were extracted; do not summarize or infer contents."
             ),
+            "latest_review": latest_review,
         }
     return {
         "found": True,
@@ -168,6 +200,7 @@ def _format_detail_row(row: sqlite3.Row) -> dict[str, Any]:
         "review_reasons": review_reasons,
         "check_codes": check_codes,
         "extracted": json.loads(row["extracted_json"]),
+        "latest_review": latest_review,
     }
 
 
@@ -223,7 +256,7 @@ def make_store_tools(
 
     @tool
     def get_document(doc_id: str) -> str:
-        """Fetch full structured details (metadata, line items, total, needs_review status and reasons) for a specific document ID such as 'CLM-001' or 'REM-006'.
+        """Fetch full structured details (metadata, line items, total, needs_review status and reasons) plus latest human review (if any, kept separate from the extraction) for a specific document ID such as 'CLM-001' or 'REM-006'.
 
         Read-only. For gated unreadable scans, returns only the 'not_readable' status and never raw OCR text.
         """
@@ -239,6 +272,7 @@ def make_store_tools(
                     "SELECT * FROM extractions WHERE UPPER(doc_id) = UPPER(?) ORDER BY path",
                     (cleaned,),
                 ).fetchall()
+            latest_review = _fetch_latest_review_readonly(conn, cleaned) if rows else None
 
         if not rows:
             return json.dumps(
@@ -249,9 +283,12 @@ def make_store_tools(
                 }
             )
         if len(rows) == 1:
-            return json.dumps(_format_detail_row(rows[0]), indent=2)
+            return json.dumps(_format_detail_row(rows[0], latest_review=latest_review), indent=2)
         return json.dumps(
-            {"found": True, "documents": [_format_detail_row(r) for r in rows]},
+            {
+                "found": True,
+                "documents": [_format_detail_row(r, latest_review=latest_review) for r in rows],
+            },
             indent=2,
         )
 

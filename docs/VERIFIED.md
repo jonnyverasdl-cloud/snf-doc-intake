@@ -130,3 +130,65 @@ No breaking conflicts with `docs/BRIEF.md`: `create_agent`, `ChatGoogleGenerativ
 - **Python**: `3.12.10` with local `.venv` (no `uv` on `PATH`).
 - **Tesseract OCR**: Installing `UB-Mannheim.TesseractOCR` / `tesseract-ocr.tesseract` via `winget` required UAC admin elevation in this non-elevated terminal. Per `docs/BRIEF.md` ("Docker unless Tesseract cannot be installed locally"), `Dockerfile.tesseract` builds a local `snf-tesseract:local` image (Debian Bookworm + `tesseract-ocr` `5.3.0`), and `ocr.py` automatically prefers a local Tesseract binary whenever installed and falls back to Docker otherwise.
 
+---
+
+## LangGraph verification for M5 (verified 2026-12-02)
+
+### Documentation pages verified (`200 OK` on 2026-12-02)
+
+- https://docs.langchain.com/oss/python/langgraph/graph-api
+- https://docs.langchain.com/oss/python/langgraph/use-graph-api
+- https://docs.langchain.com/oss/python/langgraph/interrupts
+- https://docs.langchain.com/oss/python/langgraph/persistence
+
+### Pinned package versions (`pyproject.toml`)
+
+| Package | Pinned Version | Role |
+| --- | --- | --- |
+| `langgraph` | `1.2.25` | `StateGraph`, `START`, `END`, `interrupt`, `Command` |
+| `langgraph-checkpoint` | `4.3.2` | Checkpointer base interface |
+| `langgraph-checkpoint-sqlite` | `3.1.3` | `SqliteSaver` persistent SQLite checkpointer (installed & verified 2026-12-02; transitive deps: `aiosqlite==0.22.1`, `sqlite-vec==0.1.9`) |
+
+*(FastAPI and its ASGI test client are deferred to M6 per `docs/BRIEF_M5_M6.md` and not yet installed.)*
+
+### Verified imports & signatures (inspected in `.venv` on 2026-12-02)
+
+1. **Graph with typed state, nodes, edges, and conditional edges**:
+   ```python
+   from langgraph.graph import StateGraph, START, END
+   ```
+   - `StateGraph(state_schema: type[StateT], context_schema=None, *, input_schema=None, output_schema=None)`
+   - `builder.add_node(node: str | StateNode, action: StateNode | None = None, ...)`
+   - `builder.add_edge(start_key: str | list[str], end_key: str)`
+   - `builder.add_conditional_edges(source: str, path: Callable, path_map: dict[Hashable, str] | list[str] | None = None)`
+   - `builder.compile(checkpointer=None, *, cache=None, store=None, interrupt_before=None, interrupt_after=None, debug=False, name=None, transformers=None) -> CompiledStateGraph`
+
+2. **Pausing for human input and resuming with a value**:
+   ```python
+   from langgraph.types import Command, interrupt
+   ```
+   - `interrupt(value: Any, *, response_schema: dict[str, Any] | type | None = None) -> Any`
+     - Called inside a node; pauses execution, checkpoints state, and surfaces `value` in `result["__interrupt__"]` (list of `Interrupt(value=..., id=...)`) and `graph.get_state(config).interrupts`.
+     - When resumed, LangGraph re-executes the interrupted node from the beginning and returns the resume payload from `interrupt(...)`, so any code before `interrupt(...)` in that node must be idempotent.
+   - `Command(*, graph=None, update=None, resume: dict[str, Any] | Any | None = None, goto=())`
+     - Resume a paused thread with `graph.invoke(Command(resume=payload), config={"configurable": {"thread_id": ...}})`.
+
+3. **SQLite persistence across process restarts**:
+   ```python
+   from langgraph.checkpoint.sqlite import SqliteSaver
+   ```
+   - `SqliteSaver(conn: sqlite3.Connection, *, serde=None)`
+   - `SqliteSaver.from_conn_string(conn_string: str) -> Iterator[SqliteSaver]` (context manager creating `checkpoints` and `writes` tables in the SQLite file).
+   - `graph.get_state(config: RunnableConfig, *, subgraphs: bool = False) -> StateSnapshot`
+     - Verified on `langgraph==1.2.25` + `langgraph-checkpoint-sqlite==3.1.3`: while paused, `snap.next` is `('<node_name>',)` and `snap.interrupts` contains `(Interrupt(value=..., id=...),)`; after resuming to completion, both `snap.next` and `snap.interrupts` are `()`.
+   - Keep all graph state values plain JSON-serializable types (`dict`, `list`, `str`, `int`, `float`, `bool`, `None`) for clean msgpack checkpoint serialization across restarts.
+
+4. **Mermaid diagram export**:
+   - `graph.get_graph(config=None, *, xray: int | bool = False) -> Graph`
+   - `graph.get_graph().draw_mermaid(*, with_styles: bool = True, curve_style=CurveStyle.LINEAR, node_colors=None, wrap_label_n_words: int = 9, frontmatter_config=None) -> str`
+
+### Differences vs. `docs/BRIEF_M5_M6.md`
+
+No conflicts with `docs/BRIEF_M5_M6.md`. All four LangGraph capabilities (`StateGraph` + conditional edges, `interrupt()` + `Command(resume=...)`, `SqliteSaver` in `langgraph-checkpoint-sqlite==3.1.3`, and `get_graph().draw_mermaid()`) work as described.
+
+

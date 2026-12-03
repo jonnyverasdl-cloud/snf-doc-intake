@@ -11,12 +11,78 @@ import math
 import re
 from dataclasses import dataclass
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 
 from schemas import ClaimSummary, ExtractedDocument
 
+Severity = Literal["critical", "minor"]
+
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MEMBER_ID_RE = re.compile(r"^SNF-\d{6}-[A-Z]{2}$")
+
+# Single source of truth for check severities (see docs/BRIEF_M5_M6.md).
+# Minor is descriptive text only; everything else (amounts, totals, units,
+# member ID, dates, reference numbers, revenue codes, missing fields,
+# unreadable scans, extraction errors) is critical.
+CHECK_CODE_SEVERITY: dict[str, Severity] = {
+    "missing_required_field": "critical",
+    "missing_line_items": "critical",
+    "line_items_total_mismatch": "critical",
+    "invalid_service_date": "critical",
+    "service_dates_out_of_order": "critical",
+    "invalid_document_date": "critical",
+    "invalid_member_id_format": "critical",
+    "invalid_revenue_code_format": "critical",
+    "invalid_line_item_units": "critical",
+    "invalid_line_item_amount": "critical",
+    "invalid_total_amount": "critical",
+    "scan_not_readable": "critical",
+    "extraction_error": "critical",
+    "cross_path_disagreement": "critical",  # refined per-field via FIELD_SEVERITY
+}
+
+FIELD_SEVERITY: dict[str, Severity] = {
+    # Descriptive text fields -> minor
+    "facility": "minor",
+    "patient_name": "minor",
+    "payer": "minor",
+    "description": "minor",
+    # Critical billing/identity/numeric/date fields -> critical
+    "document_type": "critical",
+    "claim_number": "critical",
+    "statement_date": "critical",
+    "remittance_number": "critical",
+    "payment_date": "critical",
+    "eft_trace_number": "critical",
+    "member_id": "critical",
+    "service_start_date": "critical",
+    "service_end_date": "critical",
+    "total": "critical",
+    "line_items_count": "critical",
+    "revenue_code": "critical",
+    "units": "critical",
+    "amount": "critical",
+}
+
+
+def severity_for_check(code: str, field: str | None = None) -> Severity:
+    """Return ``'critical'`` or ``'minor'`` for a check code (and optional field name)."""
+    if code not in CHECK_CODE_SEVERITY:
+        raise KeyError(f"Unknown check code without severity mapping: {code!r}")
+    if code == "cross_path_disagreement" and field is not None:
+        return FIELD_SEVERITY.get(field, "critical")
+    return CHECK_CODE_SEVERITY[code]
+
+
+def severity_for_reason(code: str, reason: str, field: str | None = None) -> Severity:
+    """Resolve severity from a check code and reason string (used when reading stored rows)."""
+    if field is not None:
+        return severity_for_check(code, field)
+    if code == "cross_path_disagreement":
+        prefix = reason.split(":", 1)[0].strip()
+        field_key = prefix.split(" on line ", 1)[0].strip()
+        return severity_for_check(code, field_key)
+    return severity_for_check(code)
 REVENUE_CODE_RE = re.compile(r"^\d{4}$")
 
 _CLAIM_REQUIRED_FIELDS = (
@@ -51,6 +117,13 @@ _LINE_ITEM_REQUIRED_FIELDS = ("revenue_code", "description", "units", "amount")
 class CheckFailure:
     code: str
     reason: str
+    field: str | None = None
+    severity: Severity | None = None
+
+    def __post_init__(self) -> None:
+        if self.severity is None:
+            resolved = severity_for_reason(self.code, self.reason, self.field)
+            object.__setattr__(self, "severity", resolved)
 
 
 @dataclass(frozen=True)
@@ -293,6 +366,7 @@ def compare_cross_path(
                 CheckFailure(
                     code="cross_path_disagreement",
                     reason=f"{field_name}: OCR path says {ocr_val}, image path says {image_val}",
+                    field=field_name,
                 )
             )
 
@@ -303,6 +377,7 @@ def compare_cross_path(
             CheckFailure(
                 code="cross_path_disagreement",
                 reason=f"line_items_count: OCR path says {len(ocr_items)}, image path says {len(image_items)}",
+                field="line_items_count",
             )
         )
 
@@ -322,6 +397,7 @@ def compare_cross_path(
                             f"{item_field} on line {line_num}: "
                             f"OCR path says {ocr_val}, image path says {image_val}"
                         ),
+                        field=item_field,
                     )
                 )
 

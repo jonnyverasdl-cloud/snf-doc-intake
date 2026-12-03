@@ -37,6 +37,18 @@ CREATE TABLE IF NOT EXISTS extractions (
 );
 """
 
+_REVIEWS_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    doc_id TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK (decision IN ('approve', 'correct', 'reject')),
+    corrected_json TEXT,
+    note TEXT NOT NULL,
+    reviewer TEXT NOT NULL,
+    reviewed_at TEXT NOT NULL
+);
+"""
+
 
 def _migrate_nullable_total(conn: sqlite3.Connection) -> None:
     """Migrate legacy ``extractions`` tables where ``total`` had a ``NOT NULL`` constraint."""
@@ -90,11 +102,12 @@ def _migrate_nullable_total(conn: sqlite3.Connection) -> None:
 
 
 def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
-    """Create the SQLite database and ``extractions`` table if needed."""
+    """Create the SQLite database and ``extractions`` / ``reviews`` tables if needed."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(db_path) as conn:
         conn.execute(_SCHEMA_SQL)
         _migrate_nullable_total(conn)
+        conn.execute(_REVIEWS_SCHEMA_SQL)
         conn.commit()
 
 
@@ -191,6 +204,131 @@ def fetch_extractions(
         item["check_codes"] = json.loads(item["check_codes_json"])
         results.append(item)
     return results
+
+
+VALID_REVIEW_DECISIONS = ("approve", "correct", "reject")
+
+
+def validate_review_decision(
+    *,
+    decision: str,
+    corrected: dict[str, Any] | None = None,
+    note: str = "",
+    reviewer: str = "",
+) -> dict[str, Any]:
+    """Validate a human review decision payload before resuming or saving."""
+    clean_decision = (decision or "").strip().lower()
+    if clean_decision not in VALID_REVIEW_DECISIONS:
+        raise ValueError(
+            f"Invalid review decision {decision!r}; must be one of {VALID_REVIEW_DECISIONS}."
+        )
+    clean_note = (note or "").strip()
+    clean_reviewer = (reviewer or "").strip() or "reviewer"
+    if clean_decision == "correct":
+        if not clean_note:
+            raise ValueError("A non-empty note is required when submitting a 'correct' decision.")
+        if not isinstance(corrected, dict) or not corrected:
+            raise ValueError(
+                "Non-empty corrected fields dict is required when submitting a 'correct' decision."
+            )
+    return {
+        "decision": clean_decision,
+        "corrected": corrected if clean_decision == "correct" else None,
+        "note": clean_note,
+        "reviewer": clean_reviewer,
+    }
+
+
+def save_review(
+    *,
+    doc_id: str,
+    decision: str,
+    corrected: dict[str, Any] | None = None,
+    note: str = "",
+    reviewer: str = "reviewer",
+    db_path: Path = DEFAULT_DB_PATH,
+) -> dict[str, Any]:
+    """Append a human review row to ``reviews``. Never modifies ``extractions`` or prior reviews."""
+    validated = validate_review_decision(
+        decision=decision,
+        corrected=corrected,
+        note=note,
+        reviewer=reviewer,
+    )
+    init_db(db_path)
+    reviewed_at = datetime.now(timezone.utc).isoformat()
+    corrected_json = (
+        json.dumps(validated["corrected"], sort_keys=True)
+        if validated["corrected"] is not None
+        else None
+    )
+    with sqlite3.connect(db_path) as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO reviews (doc_id, decision, corrected_json, note, reviewer, reviewed_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                doc_id,
+                validated["decision"],
+                corrected_json,
+                validated["note"],
+                validated["reviewer"],
+                reviewed_at,
+            ),
+        )
+        review_id = cursor.lastrowid
+        conn.commit()
+    return {
+        "id": review_id,
+        "doc_id": doc_id,
+        "decision": validated["decision"],
+        "corrected": validated["corrected"],
+        "note": validated["note"],
+        "reviewer": validated["reviewer"],
+        "reviewed_at": reviewed_at,
+    }
+
+
+def fetch_reviews(
+    db_path: Path = DEFAULT_DB_PATH,
+    *,
+    doc_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch human review rows in chronological order (oldest first)."""
+    if not db_path.exists():
+        return []
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reviews'"
+        ).fetchone()
+        if not has_table:
+            return []
+        if doc_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM reviews WHERE UPPER(doc_id) = UPPER(?) ORDER BY id ASC",
+                (doc_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM reviews ORDER BY id ASC").fetchall()
+
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item["corrected"] = json.loads(item["corrected_json"]) if item["corrected_json"] else None
+        results.append(item)
+    return results
+
+
+def fetch_latest_review(
+    db_path: Path = DEFAULT_DB_PATH,
+    *,
+    doc_id: str,
+) -> dict[str, Any] | None:
+    """Return the most recent review row for ``doc_id``, or None."""
+    reviews = fetch_reviews(db_path=db_path, doc_id=doc_id)
+    return reviews[-1] if reviews else None
 
 
 def _is_non_comparable_row(row: dict[str, Any]) -> bool:

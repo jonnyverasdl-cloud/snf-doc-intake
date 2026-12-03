@@ -76,6 +76,48 @@ The four runs above were produced at commit `ddfaf69`. The line-item validity ch
 5. **The store was ready to invent a value even though the model was not.**
    A code review after M4 found that `store.py` wrote `0.0` into the `total` column whenever the extracted total was `null`, because the column was declared `NOT NULL`. That contradicts the project's own rule that a missing value is never replaced. It was a latent defect: in the saved runs no readable document had a `null` total, and the 13 gated rows that carried `0.0` are never exposed by the agent tools. The column is now nullable, existing databases are migrated on `init_db`, and a test covers it. The lesson is that "do not invent" has to be enforced at every layer that touches the data, including the storage code, not only in the prompt and the schema.
 
+## Intake pipeline graph (`pipeline.py` & `review.py`)
+
+Each document runs through a LangGraph `StateGraph` backed by SQLite checkpointing (`SqliteSaver`). Any document with a review flag (critical or minor) pauses at `human_review` via `interrupt()` and resumes via `Command(resume=...)` (`approve`, `correct` with required note, or `reject`). Raw extractions remain immutable; human decisions append to the `reviews` table. See [docs/GRAPH.md](docs/GRAPH.md) for the standalone diagram.
+
+```mermaid
+---
+config:
+  flowchart:
+    curve: linear
+---
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	load_document(load_document)
+	run_ocr(run_ocr)
+	readability_gate(readability_gate)
+	extract_ocr(extract_ocr)
+	extract_image(extract_image)
+	run_doc_checks(run_doc_checks)
+	cross_path_check(cross_path_check)
+	human_review(human_review)
+	persist(persist)
+	__end__([<p>__end__</p>]):::last
+	__start__ --> load_document;
+	cross_path_check -.-> human_review;
+	cross_path_check -.-> persist;
+	extract_image --> run_doc_checks;
+	extract_ocr --> extract_image;
+	human_review --> persist;
+	load_document -.-> run_doc_checks;
+	load_document -.-> run_ocr;
+	readability_gate -.-> extract_image;
+	readability_gate -.-> extract_ocr;
+	run_doc_checks -.-> cross_path_check;
+	run_doc_checks -.-> human_review;
+	run_doc_checks -.-> persist;
+	run_ocr --> readability_gate;
+	persist --> __end__;
+	classDef default fill:#f2f0ff,line-height:1.2
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc
+```
+
 ## The CLI agent (`agent.py` & `chat.py`)
 
 Built with LangChain 1.5.2 `create_agent` and `InMemorySaver` for multi-turn conversation history, exposing three **read-only** SQLite tools (enforced via SQLite `?mode=ro`):
