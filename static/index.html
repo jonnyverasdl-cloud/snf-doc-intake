@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SNF Document Intake — Local Review Queue</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="demo-banner" role="banner">
+    <strong>Synthetic data. Local demo.</strong>
+    <span>Bound to 127.0.0.1 with no authentication. Raw extractions are never overwritten.</span>
+  </div>
+
+  <header class="app-header">
+    <div class="app-header-inner">
+      <div class="brand">
+        <h1>SNF Billing Review Queue</h1>
+        <span id="db-label" class="meta-chip">Loading store...</span>
+      </div>
+      <nav class="main-nav" aria-label="Primary navigation">
+        <button type="button" id="nav-queue" class="nav-btn active" aria-current="page">
+          Queue <span id="nav-queue-count" class="count-pill">0</span>
+        </button>
+        <button type="button" id="nav-history" class="nav-btn">
+          History <span id="nav-history-count" class="count-pill">0</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="app-main" class="app-main" tabindex="-1">
+    <div id="global-notice" class="notice hidden" role="status" aria-live="polite"></div>
+
+    <!-- Screen 1: Queue -->
+    <section id="view-queue" class="view" aria-labelledby="queue-heading">
+      <div class="section-header">
+        <div>
+          <h2 id="queue-heading">Paused Documents</h2>
+          <p id="queue-subtitle" class="subtitle">Critical issues are listed first. Minor-only items still require human review.</p>
+        </div>
+        <button type="button" id="btn-refresh-queue" class="btn btn-secondary">Refresh</button>
+      </div>
+      <div id="queue-container"></div>
+    </section>
+
+    <!-- Screen 2 & 3: Review + Actions -->
+    <section id="view-review" class="view hidden" aria-labelledby="review-doc-title">
+      <div class="review-topbar">
+        <button type="button" id="btn-back-queue" class="btn btn-secondary">&larr; Back to Queue</button>
+        <div class="review-title-group">
+          <h2 id="review-doc-title">Document</h2>
+          <span id="review-doc-type" class="meta-chip"></span>
+          <span id="review-status-pill" class="status-pill"></span>
+          <span id="review-flag-badges" class="flag-group"></span>
+          <span id="review-wait-time" class="meta-chip"></span>
+        </div>
+      </div>
+
+      <section class="card reasons-card" aria-labelledby="reasons-heading">
+        <h3 id="reasons-heading">Review Reasons</h3>
+        <ul id="review-reasons-list" class="reasons-list"></ul>
+      </section>
+
+      <div id="reviewed-banner" class="card reviewed-banner hidden" aria-live="polite"></div>
+
+      <div class="review-split">
+        <!-- Left pane: Scan viewer -->
+        <section class="card scan-pane" aria-labelledby="scan-heading">
+          <div class="scan-toolbar">
+            <h3 id="scan-heading">Scanned Document</h3>
+            <div class="zoom-controls" role="group" aria-label="Scan zoom controls">
+              <span id="zoom-level" class="zoom-readout" aria-live="polite">Zoom: Fit</span>
+              <button type="button" id="btn-zoom-out" class="btn btn-small" aria-label="Zoom out">-</button>
+              <button type="button" id="btn-zoom-in" class="btn btn-small" aria-label="Zoom in">+</button>
+              <button type="button" id="btn-zoom-100" class="btn btn-small">100%</button>
+              <button type="button" id="btn-zoom-fit" class="btn btn-small">Fit</button>
+            </div>
+          </div>
+          <div id="scan-viewport" class="scan-viewport" tabindex="0" aria-label="Scrollable scan image">
+            <img id="scan-image" alt="Scanned billing document" class="scan-img fit">
+          </div>
+        </section>
+
+        <!-- Right pane: Fields + Actions -->
+        <section class="fields-pane" aria-labelledby="fields-heading">
+          <div class="card">
+            <div class="fields-header">
+              <h3 id="fields-heading">Extracted Fields</h3>
+              <span id="mode-indicator" class="meta-chip">View mode</span>
+            </div>
+            <div id="gated-notice" class="gated-box hidden" role="note"></div>
+            <div id="fields-table-wrap"></div>
+            <h4 class="subheading">Line Items</h4>
+            <div id="line-items-wrap"></div>
+          </div>
+
+          <section id="actions-card" class="card actions-card" aria-labelledby="actions-heading">
+            <h3 id="actions-heading">Review Decision</h3>
+            <p class="subtitle">Submitting resumes the LangGraph pipeline and appends a new row to <code>reviews</code>. Raw extractions are never changed.</p>
+
+            <div class="form-grid">
+              <div class="form-field">
+                <label for="input-reviewer">Reviewer</label>
+                <input id="input-reviewer" type="text" value="Jon" autocomplete="name">
+              </div>
+              <div class="form-field form-field-full">
+                <label for="input-note">Review Note <span id="note-required-tag" class="required-hint">(required for Correct)</span></label>
+                <textarea id="input-note" rows="3" placeholder="Explain what you verified or corrected..."></textarea>
+              </div>
+            </div>
+
+            <div id="form-error" class="alert-error hidden" role="alert"></div>
+
+            <div id="action-buttons" class="action-buttons">
+              <button type="button" id="btn-action-approve" class="btn btn-primary">Approve</button>
+              <button type="button" id="btn-action-correct" class="btn btn-secondary">Correct Fields</button>
+              <button type="button" id="btn-action-reject" class="btn btn-danger">Reject</button>
+            </div>
+
+            <div id="correct-mode-bar" class="action-buttons hidden">
+              <button type="button" id="btn-submit-correct" class="btn btn-primary">Review &amp; Submit Correction</button>
+              <button type="button" id="btn-cancel-correct" class="btn btn-secondary">Cancel Editing</button>
+            </div>
+
+            <div id="confirm-panel" class="confirm-panel hidden" role="region" aria-labelledby="confirm-title">
+              <h4 id="confirm-title">Confirm Decision</h4>
+              <p id="confirm-summary"></p>
+              <ul id="confirm-changes" class="confirm-changes"></ul>
+              <div class="action-buttons">
+                <button type="button" id="btn-confirm-submit" class="btn btn-primary">Confirm &amp; Submit</button>
+                <button type="button" id="btn-confirm-cancel" class="btn btn-secondary">Cancel</button>
+              </div>
+            </div>
+          </section>
+        </section>
+      </div>
+    </section>
+
+    <!-- Screen 4: History -->
+    <section id="view-history" class="view hidden" aria-labelledby="history-heading">
+      <div class="section-header">
+        <div>
+          <h2 id="history-heading">Review History</h2>
+          <p class="subtitle">Append-only log of past human decisions alongside each document's original extraction flags.</p>
+        </div>
+        <button type="button" id="btn-refresh-history" class="btn btn-secondary">Refresh</button>
+      </div>
+      <div id="history-container"></div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

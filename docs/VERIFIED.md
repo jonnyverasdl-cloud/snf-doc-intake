@@ -149,7 +149,31 @@ No breaking conflicts with `docs/BRIEF.md`: `create_agent`, `ChatGoogleGenerativ
 | `langgraph-checkpoint` | `4.3.2` | Checkpointer base interface |
 | `langgraph-checkpoint-sqlite` | `3.1.3` | `SqliteSaver` persistent SQLite checkpointer (installed & verified 2026-12-02; transitive deps: `aiosqlite==0.22.1`, `sqlite-vec==0.1.9`) |
 
-*(FastAPI and its ASGI test client are deferred to M6 per `docs/BRIEF_M5_M6.md` and not yet installed.)*
+*(FastAPI and its ASGI test client were installed and verified for M6 below.)*
+
+---
+
+## FastAPI verification for M6 (verified 2026-12-02)
+
+### Documentation pages referenced
+- https://fastapi.tiangolo.com/tutorial/testing/
+- https://fastapi.tiangolo.com/tutorial/static-files/
+
+### Pinned package versions (`pyproject.toml`)
+
+| Package | Pinned Version | Role |
+| --- | --- | --- |
+| `fastapi` | `0.165.0` | Local review API (`review_app.py`) |
+| `uvicorn` | `0.55.0` | Local ASGI server bound to `127.0.0.1` only |
+| `starlette` | `1.10.0` | Underlying ASGI framework & `TestClient` (transitive dep of `fastapi`) |
+
+### Verified imports & signatures (inspected in `.venv` on 2026-12-02)
+
+- `from fastapi import FastAPI, HTTPException`
+- `from fastapi.responses import FileResponse` — `FileResponse(path, status_code=200, media_type=None, ...)`
+- `from fastapi.staticfiles import StaticFiles` — `StaticFiles(*, directory=None, html=False, check_dir=True, follow_symlink=False)`
+- `from fastapi.testclient import TestClient` — `TestClient(app, base_url="http://testserver", raise_server_exceptions=True, ...)` (uses installed `httpx==0.29.0`)
+- Note: `FastAPI` 0.165.0 enables `strict_content_type=True` by default, so JS `fetch()` POST calls must send `"Content-Type": "application/json"`.
 
 ### Verified imports & signatures (inspected in `.venv` on 2026-12-02)
 

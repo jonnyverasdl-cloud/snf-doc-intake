@@ -23,6 +23,8 @@ dependencies = [
     "pillow==13.0.0",
     "numpy==2.5.5",
     "pytesseract==0.3.13",
+    "fastapi==0.165.0",
+    "uvicorn==0.55.0",
 ]
 
 [project.optional-dependencies]
@@ -41,6 +43,7 @@ py-modules = [
     "ocr",
     "pipeline",
     "review",
+    "review_app",
     "schemas",
     "store",
 ]

@@ -2,7 +2,7 @@
 
 Every document in this repository is 100% synthetic, generated deterministically by a script in this repo with a fixed seed (`20260101`). No real patient, facility, payer, or client data is used anywhere in this repository, and nothing from any earlier client project is included.
 
-A LangChain 1.x learning project built on a realistic skilled nursing facility (SNF) billing intake problem: generating synthetic scanned claim summaries and remittance advices, extracting structured fields through two paths (Tesseract OCR -> Gemini vs. scanned PNG straight to Gemini), checking the results deterministically, comparing every field against ground truth, and answering questions over the SQLite store with a read-only CLI agent.
+A LangChain 1.x / LangGraph learning project built on a realistic skilled nursing facility (SNF) billing intake problem: generating synthetic scanned claim summaries and remittance advices, extracting structured fields through two paths (Tesseract OCR -> Gemini vs. scanned PNG straight to Gemini), checking results deterministically, pausing flagged documents in a SQLite-checkpointed LangGraph pipeline for human review in a local FastAPI queue UI, and answering questions over the SQLite store with a read-only CLI agent.
 
 ## Run it from a clean clone
 
@@ -26,10 +26,32 @@ python -m venv .venv
 .venv\Scripts\python chat.py
 ```
 
+### Run the LangGraph intake pipeline and local review queue UI
+
+Once extractions are stored in SQLite (or live with `--live`), run documents through the LangGraph pipeline and review paused items in the browser or CLI:
+
+```powershell
+# Run all stored documents through the LangGraph pipeline (zero API calls)
+.venv\Scripts\python pipeline.py --all --from-store
+
+# Or run a single document live through OCR -> gate -> Gemini -> checks -> pause/persist
+.venv\Scripts\python pipeline.py --doc CLM-001 --live
+
+# List paused documents (critical first) or submit a decision from the CLI
+.venv\Scripts\python review.py --list
+.venv\Scripts\python review.py --doc CLM-006 --approve --note "Verified against scan" --reviewer "Jon"
+
+# Start the local review queue UI (127.0.0.1 only, no auth — local demo on synthetic data)
+.venv\Scripts\python review_app.py --db-path data/intake.db
+
+# Review the hard fax set in the same UI
+.venv\Scripts\python review_app.py --db-path data/intake_hard.db --scans-dir data/scans_hard
+```
+
 **Prerequisites & optional commands:**
 - Before step 3: install Tesseract locally (`winget install tesseract-ocr.tesseract` on Windows, or `brew install tesseract` / `apt install tesseract-ocr`). If Tesseract cannot be installed locally, build the fallback image once: `docker build -f Dockerfile.tesseract -t snf-tesseract:local .` (`ocr.py` uses local Tesseract first and falls back to Docker automatically).
-- Before step 4: create a `.env` file (gitignored) with `GOOGLE_API_KEY=...` and `GEMINI_MODEL=gemini-3.5-flash-lite` (model names are never hard-coded; see [docs/VERIFIED.md](docs/VERIFIED.md)).
-- Offline test suite (no API key, no network): `.venv\Scripts\pytest -v` (`38` offline tests; live tests are opt-in via `pytest -m live`).
+- Before step 4 or `--live`: create a `.env` file (gitignored) with `GOOGLE_API_KEY=...` and `GEMINI_MODEL=gemini-3.5-flash-lite` (model names are never hard-coded; see [docs/VERIFIED.md](docs/VERIFIED.md)).
+- Offline test suite (no API key, no network): `.venv\Scripts\pytest -v` (`69` offline tests; live tests are opt-in via `pytest -m live`).
 - Hard fax set & cross-path check:
   - `.venv\Scripts\python make_docs.py --hard` and `.venv\Scripts\python ocr.py --scans-dir data/scans_hard --output-dir data/ocr_hard`
   - `.venv\Scripts\python store.py --cross-path --db-path data/intake.db` (compares stored OCR vs. image records with zero new API calls)
@@ -118,6 +140,14 @@ graph TD;
 	classDef last fill:#bfb6fc
 ```
 
+## Local human review queue (`review_app.py`)
+
+A local FastAPI review queue UI now exists for clearing paused LangGraph documents in a browser (**local demo on synthetic data only; bound strictly to `127.0.0.1` with no authentication**). It works completely offline (static HTML/CSS/plain JS, zero CDN/web fonts), displays the scanned document beside extracted fields, highlights cross-path disagreements with three unpreselected correction choices (`Use OCR`, `Use Image`, `Type another`), validates submitted corrections against the Pydantic document schema, resumes the LangGraph thread via `pipeline.resume_document` (never writing to SQLite directly), and records past decisions in an append-only `reviews` table while keeping raw extractions immutable.
+
+![Review screen showing scanned claim, check reasons, side-by-side disagreements, and compact line items](docs/screenshots/02_review_baseline.png)
+
+What exists today is a single-user local queue. For production use, the review queue is still missing **authentication**, **role-based access control**, **multi-user concurrency/assignment**, and **audit export**.
+
 ## The CLI agent (`agent.py` & `chat.py`)
 
 Built with LangChain 1.5.2 `create_agent` and `InMemorySaver` for multi-turn conversation history, exposing three **read-only** SQLite tools (enforced via SQLite `?mode=ro`):
@@ -154,13 +184,13 @@ By default, `chat.py` reads the **OCR path (`--path ocr`)** slice of `data/intak
 - **Cheapest model tested:** All live runs used `gemini-3.5-flash-lite` after `gemini-3.8-flash` returned `503 UNAVAILABLE` / `504 DEADLINE_EXCEEDED` during baseline testing.
 - **Search does not scale:** `search_documents` loads every row for the selected path and filters in Python. That is fine for 24 rows and would need an index or full-text search for a real corpus.
 - **Retry detection is heuristic:** transient errors are recognized partly by matching words such as `timeout` or `503` in the error text, so a non-transient error containing them would also be retried, up to the retry cap.
+- **Finished documents are not re-reviewed automatically:** once a document's LangGraph thread finishes human review, extracting the same `doc_id` again does not pause it for a second review.
 
 ## What a real system would need
 
 This repository is a local learning prototype. A production SNF intake system would need:
 - **PHI handling and HIPAA compliance:** Business Associate Agreements (BAAs) with LLM/cloud providers, zero-data-retention endpoints, encryption in transit and at rest, audit trails, and PHI minimization.
-- **Access control:** User authentication, role-based permissions, and facility/tenant isolation rather than an open local CLI.
-- **A human review queue:** A dedicated review workflow showing the original scan beside extracted fields, tracking reviewer sign-off, and keeping raw extractions immutable alongside audited corrections.
+- **Production review queue controls:** The local review queue (`review_app.py`) demonstrates the review flow on synthetic data, but production still requires user authentication, role-based permissions, facility/tenant isolation, multi-user queue locking/assignment, and formal audit export.
 - **PostgreSQL:** Replacing single-file SQLite for multi-user concurrency, migrations, backups, and row-level security.
 - **OCR confidence scores:** Using Tesseract word/bounding-box confidence scores (e.g., TSV output) rather than text-anchor heuristics alone to gate unreadable scans.
 - **Upstream OCR fixes:** Deskewing, denoising, and preprocessing scans before OCR to eliminate systematic errors like `Level I` -> `Level |` and mangled digits.
